@@ -1,4 +1,4 @@
-//! Mock of the Windows desktop for the Desktop page.
+//! The Windows desktop on the Desktop page, with what this PC has on it.
 
 use rutova_draw::Canvas;
 use crate::layout::{Rect, DESKTOP_TAB_START_MENU, DESKTOP_TAB_STATS, DESKTOP_TAB_WHEEL};
@@ -7,6 +7,10 @@ use rutova_core::looks::{bar_frame, start_glass, stats_film, taskbar_glass, PRIS
 use rutova_core::radial::node_angle_rad;
 use rutova_core::start_menu::StartMenuSettings;
 use rutova_core::taskbar::TaskbarSettings;
+use rutova_core::taskbar_hud::{build_hud_cells, TelemetrySample};
+use rutova_win::imaging::Still;
+use rutova_win::real_desk::{Named, RealDesk};
+use std::sync::Arc;
 
 const PURE_BLACK: u32 = 0x000000;
 const SURFACE_LO: u32 = 0x1C1C1C;
@@ -23,6 +27,37 @@ const BAR_SHARE: f32 = 0.085;
 const ICONS: [u32; 7] = [
     0xF0F0F0, 0xB8B8B8, 0xD6D6D6, 0x9A9A9A, 0xE4E4E4, 0xAAAAAA, 0xC8C8C8,
 ];
+
+/// What was last read from this PC:
+#[derive(Default)]
+pub struct Seen {
+    pub desk: RealDesk,
+    pub sample: Option<TelemetrySample>,
+    pub wallpaper: Option<Arc<Still>>,
+}
+
+/// Numbers to show until the real ones are there.
+fn example_sample() -> TelemetrySample {
+    const GB: u64 = 1 << 30;
+    TelemetrySample {
+        cpu_pct: 12.0,
+        cpu_ghz: 3.1,
+        ram_pct: 41.0,
+        ram_used_bytes: 13 * GB / 2,
+        ram_total_bytes: 16 * GB,
+        ram_avail_bytes: 19 * GB / 2,
+        gpu_available: true,
+        gpu_pct: 8.0,
+        gpu_vram_used_bytes: GB,
+        gpu_vram_total_bytes: 8 * GB,
+        net_down_bps: 2_202_009.0,
+        net_up_bps: 122_880.0,
+        ssd_available: true,
+        ssd_read_bps: 419_430.0,
+        ssd_write_bps: 104_857.0,
+        ssd_active_pct: 3.0,
+    }
+}
 
 /// The wallpaper itself, or neutral hills light enough to show see-through styles.
 pub fn backdrop(c: &mut Canvas, screen: Rect, v: &View, fit: &str) {
@@ -87,13 +122,13 @@ fn stats_start(style: &str, tb: &TaskbarSettings, leave_room: bool) -> f32 {
 }
 
 /// Where the camera goes for a tab.
-pub fn camera(tab: i32, window: (f32, f32), screen: Rect, sm: &StartMenuSettings, wide: f32) -> Camera {
+pub fn camera(tab: i32, window: (f32, f32), screen: Rect, sm: &StartMenuSettings, wide: f32, pins: usize) -> Camera {
     let (width, height) = window;
     let bar_h = bar_height(screen);
     let middle = (screen.x + screen.w / 2.0, screen.y + screen.h / 2.0);
     let (zoom, look_at) = match tab {
         DESKTOP_TAB_START_MENU => {
-            let menu = start_menu_rect(screen, bar_h, sm);
+            let menu = start_menu_rect(screen, bar_h, sm, pins);
             let tall = screen.bottom() - menu.y;
             let zoom = (screen.h / (tall + 12.0)).min(screen.w / (menu.w + 24.0)).clamp(1.0, 1.5);
             (zoom, (menu.x + menu.w / 2.0, menu.y + tall / 2.0))
@@ -121,7 +156,7 @@ pub fn camera(tab: i32, window: (f32, f32), screen: Rect, sm: &StartMenuSettings
 pub fn draw(c: &mut Canvas, screen: Rect, v: &View, rise: f32) {
     let (screen, bar_h) = seen_screen(screen, v);
     if rise > 0.0 {
-        let menu = start_menu_rect(screen, bar_h, &v.start_menu);
+        let menu = start_menu_rect(screen, bar_h, &v.start_menu, pins(&v.seen.desk));
         let hidden = (1.0 - rise) * (screen.bottom() - bar_h - menu.y + 2.0);
         c.clip(Rect::new(screen.x, screen.y - 40.0, screen.w, screen.h + 40.0 - bar_h));
         start_menu(
@@ -129,6 +164,7 @@ pub fn draw(c: &mut Canvas, screen: Rect, v: &View, rise: f32) {
             Rect::new(screen.x, screen.y + hidden, screen.w, screen.h),
             bar_h,
             &v.start_menu,
+            &v.seen.desk,
         );
         c.unclip();
     }
@@ -205,16 +241,36 @@ pub fn wheel(c: &mut Canvas, area: Rect, v: &View, open: f32) {
 
 const TRAY: f32 = 172.0;
 
-/// Left edge, size and gap of the icons on the taskbar.
-fn bar_icons(bar: Rect) -> (f32, f32, f32) {
-    let size = bar.h * 0.46;
-    let gap = size * 0.72;
-    let total = ICONS.len() as f32 * size + (ICONS.len() - 1) as f32 * gap;
-    (bar.x + (bar.w - total) / 2.0, size, gap)
+/// How many apps are pinned in Start.
+pub fn pins(desk: &RealDesk) -> usize {
+    desk.pins.as_ref().map_or(16, Vec::len)
+}
+
+fn tray_on_left(desk: &RealDesk) -> bool {
+    desk.tray.is_some_and(|(x, w)| x + w / 2.0 < desk.bar_wide / 2.0)
+}
+
+/// Left edge, size and gap of the icons on the taskbar, and how many there are.
+fn bar_icons(bar: Rect, desk: &RealDesk) -> (f32, f32, f32, usize) {
+    let unit = bar.h / 48.0;
+    let count = if desk.buttons.is_empty() { ICONS.len() } else { desk.buttons.len() };
+    let all = |size: f32, gap: f32| count as f32 * (size + gap) - gap;
+    let (mut size, mut gap) = (bar.h * 0.46, bar.h * 0.46 * 0.72);
+    let room = bar.w - 2.0 * (TRAY + 30.0) * unit;
+    let fit = (room.max(bar.w * 0.3) / all(size, gap)).min(1.0);
+    (size, gap) = (size * fit, gap * fit);
+    let total = all(size, gap);
+    let along = match (desk.buttons.first(), desk.buttons.last()) {
+        (Some(first), Some(last)) => first.x / (desk.bar_wide - (last.x + last.w - first.x)).max(1.0),
+        _ => 0.5,
+    };
+    let (least, most) = (bar.x + 14.0 * unit, bar.right() - total - 14.0 * unit);
+    let left = least + along.clamp(0.0, 1.0) * (most - least).max(0.0);
+    (left, size, gap, count)
 }
 
 /// The shapes a style draws behind the taskbar and how round they are.
-fn bar_shapes(tb: &TaskbarSettings, bar: Rect) -> (Vec<Rect>, f32) {
+fn bar_shapes(tb: &TaskbarSettings, bar: Rect, desk: &RealDesk) -> (Vec<Rect>, f32) {
     let frame = bar_frame(
         &tb.style,
         tb.floating,
@@ -226,26 +282,34 @@ fn bar_shapes(tb: &TaskbarSettings, bar: Rect) -> (Vec<Rect>, f32) {
     let (side, top) = (frame.side as f32 * unit, bar.y + frame.top as f32 * unit);
     let h = bar.h - (frame.top + frame.bottom) as f32 * unit;
     let shapes = if frame.pad > 0 {
-        let (left, _, _) = bar_icons(bar);
-        let left = left - (frame.pad as f32 + 6.0) * unit;
+        let (left, size, gap, count) = bar_icons(bar, desk);
+        let pad = (frame.pad as f32 + 6.0) * unit;
+        let start = (left - pad).max(bar.x);
+        let end = (left + count as f32 * (size + gap) - gap + pad).min(bar.right());
         let tray = TRAY * unit;
-        vec![
-            Rect::new(left, top, bar.x * 2.0 + bar.w - 2.0 * left, h),
-            Rect::new(bar.right() - side - tray, top, tray, h),
-        ]
+        let tray_x = if tray_on_left(desk) { bar.x + side } else { bar.right() - side - tray };
+        vec![Rect::new(start, top, end - start, h), Rect::new(tray_x, top, tray, h)]
     } else {
         vec![Rect::new(bar.x + side, top, bar.w - 2.0 * side, h)]
     };
     (shapes, (frame.radius as f32 * unit).min(h / 2.0))
 }
 
+/// The icon of an app, or a plain shape in its place.
+fn picture(c: &mut Canvas, place: Rect, icon: Option<&Arc<Still>>, index: usize) {
+    match icon {
+        Some(icon) => c.image_fit(icon, place, "fit"),
+        None => c.fill(place, ICONS[index % ICONS.len()], place.w * 0.24),
+    }
+}
+
 fn taskbar(c: &mut Canvas, screen: Rect, bar_h: f32, v: &View) {
-    let tb = &v.taskbar;
+    let (tb, desk) = (&v.taskbar, &v.seen.desk);
     let bar = Rect::new(screen.x, screen.bottom() - bar_h, screen.w, bar_h);
     if tb.enabled {
         let darkness = f32::from(tb.opacity) / 100.0;
         let film = taskbar_glass(&tb.style).map_or((PURE_BLACK, darkness), |g| g.film(darkness));
-        let (shapes, radius) = bar_shapes(tb, bar);
+        let (shapes, radius) = bar_shapes(tb, bar, desk);
         for mut shape in shapes {
             let shelf = tb.style == "shelf";
             if shelf {
@@ -277,11 +341,12 @@ fn taskbar(c: &mut Canvas, screen: Rect, bar_h: f32, v: &View) {
         c.line(bar.x, bar.y, bar.right(), bar.y, LINE_LIT, 1.0);
     }
 
-    let (left, size, gap) = bar_icons(bar);
+    let (left, size, gap_between, count) = bar_icons(bar, desk);
     let y = bar.y + (bar_h - size) / 2.0;
-    for (index, &color) in ICONS.iter().enumerate() {
-        let x = left + index as f32 * (size + gap);
-        if index == 0 {
+    for index in 0..count {
+        let x = left + index as f32 * (size + gap_between);
+        let button = desk.buttons.get(index);
+        if button.map_or(index == 0, |button| button.start) {
             let cell = size * 0.45;
             for (dx, dy) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
                 c.fill(
@@ -291,35 +356,31 @@ fn taskbar(c: &mut Canvas, screen: Rect, bar_h: f32, v: &View) {
                 );
             }
         } else {
-            c.fill(Rect::new(x, y, size, size), color, size * 0.24);
+            picture(c, Rect::new(x, y, size, size), button.and_then(|button| button.icon.as_ref()), index);
         }
     }
     let unit = bar_h / 48.0;
-    let tray = bar.right() - (12.0 + TRAY) * unit;
-    for index in 0..3 {
-        c.dot(tray + (22.0 + index as f32 * 22.0) * unit, bar.y + bar_h / 2.0, 4.0 * unit, TEXT);
+    let left_tray = tray_on_left(desk);
+    let tray = if left_tray { bar.x + 12.0 * unit } else { bar.right() - (12.0 + TRAY) * unit };
+    let signs = if left_tray { ['\u{E767}', '\u{E701}', '\u{E70E}'] } else { ['\u{E70E}', '\u{E701}', '\u{E767}'] };
+    let signs_x = if left_tray { tray + 88.0 * unit } else { tray + 4.0 * unit };
+    for (index, sign) in signs.into_iter().enumerate() {
+        let place = Rect::new(signs_x + index as f32 * 24.0 * unit, bar.y, 24.0 * unit, bar_h);
+        c.symbol(sign, place, 12.0 * unit, TEXT);
     }
-    c.label(
-        "10:24",
-        Rect::new(tray + 84.0 * unit, bar.y, 80.0 * unit, bar_h),
-        8.5,
-        WHITE,
-        false,
-        true,
-    );
+    let (time, date) = &v.clock;
+    let text = Rect::new(if left_tray { tray } else { tray + 78.0 * unit }, bar.y, 86.0 * unit, bar_h);
+    if date.is_empty() {
+        c.label(time, text, 9.0 * unit, WHITE, false, true);
+    } else {
+        let line = |down: f32| Rect::new(text.x, bar.y + down * unit, text.w, 16.0 * unit);
+        c.label(time, line(8.0), 8.8 * unit, WHITE, false, true);
+        c.label(date, line(24.0), 8.8 * unit, WHITE, false, true);
+    }
 
     let hud = &v.taskbar_hud;
     if hud.enabled && v.start_rise < 0.5 {
-        let stats: Vec<(&str, &str)> = [
-            (hud.show_cpu, ("CPU", "12%")),
-            (hud.show_ram, ("RAM", "41%")),
-            (hud.show_gpu, ("GPU", "8%")),
-            (hud.show_net, ("NET", "2.1")),
-            (hud.show_ssd, ("SSD", "0.4")),
-        ]
-        .into_iter()
-        .filter_map(|(shown, text)| shown.then_some(text))
-        .collect();
+        let stats = build_hud_cells(hud, v.seen.sample.as_ref().unwrap_or(&example_sample()));
         if stats.is_empty() {
             return;
         }
@@ -328,17 +389,25 @@ fn taskbar(c: &mut Canvas, screen: Rect, bar_h: f32, v: &View) {
         let start = stats_start(style, tb, hud.avoid_widgets);
         let rail = if style == "prism" { 9.0 } else { 0.0 };
         let pad = if shell.is_some() { 13.0 } else { 4.0 };
-        let (column, gap) = if hud.compact { (60.0, 8.0) } else { (43.0, 6.0) };
+        let (least, gap) = if hud.compact { (60.0, 8.0) } else { (43.0, 6.0) };
+        let mut column: f32 = least;
+        for cell in &stats {
+            let (text, size) = if hud.compact { (&cell.compact_text, 8.4) } else { (&cell.value, 9.0) };
+            column = column.max(c.text_width(text, size, !hud.compact) + 6.0);
+        }
         let count = stats.len() as f32;
         let wanted = 2.0 * pad + rail + count * column + (count - 1.0) * gap;
-        let start = bar.x + start * unit.min(bar.w / v.screen_wide.max(640.0));
-        let zoom = unit * ((left - 24.0 * unit - start) / (wanted * unit)).min(1.0);
+        let inset = start * unit.min(bar.w / v.screen_wide.max(640.0));
+        let icons_end = left + count as f32 * (size + gap_between) - gap_between;
+        let free = if left_tray { bar.right() - icons_end } else { left - bar.x };
+        let zoom = unit * ((free - 24.0 * unit - inset) / (wanted * unit)).min(1.0);
         if zoom <= 0.0 {
             return;
         }
+        let start = if left_tray { bar.right() - inset - wanted * zoom } else { bar.x + inset };
         let middle = bar.y + bar_h / 2.0;
         if let Some(film) = shell {
-            let (shapes, radius) = bar_shapes(tb, bar);
+            let (shapes, radius) = bar_shapes(tb, bar, desk);
             let mut shape = Rect::new(start, shapes[0].y, wanted * zoom, shapes[0].h);
             let shelf = style == "shelf";
             if shelf {
@@ -355,7 +424,7 @@ fn taskbar(c: &mut Canvas, screen: Rect, bar_h: f32, v: &View) {
         if style == "prism" {
             c.fill(Rect::new(start + 2.0 * zoom, middle - 14.0 * zoom, 2.5 * zoom, 28.0 * zoom), PRISM_EDGE[0].0, zoom);
         }
-        for (index, (name, value)) in stats.into_iter().enumerate() {
+        for (index, cell) in stats.into_iter().enumerate() {
             let x = start + (pad + rail + index as f32 * (column + gap)) * zoom;
             let w = column * zoom;
             if index > 0 && shell.is_none() {
@@ -364,34 +433,34 @@ fn taskbar(c: &mut Canvas, screen: Rect, bar_h: f32, v: &View) {
             }
             let row = |up: f32, h: f32| Rect::new(x - 4.0, middle + up * zoom, w + 8.0, h * zoom);
             if hud.compact {
-                c.label(&format!("{name} {value}"), row(-10.0, 20.0), 8.4 * zoom, WHITE, false, true);
+                c.label(&cell.compact_text, row(-10.0, 20.0), 8.4 * zoom, WHITE, false, true);
             } else {
-                c.label(name, row(-17.0, 14.0), 6.6 * zoom, TEXT2, false, true);
-                c.label(value, row(-3.0, 17.0), 9.0 * zoom, WHITE, true, true);
+                c.label(&cell.label, row(-17.0, 14.0), 6.6 * zoom, TEXT2, false, true);
+                c.label(&cell.value, row(-3.0, 17.0), 9.0 * zoom, WHITE, true, true);
             }
         }
     }
 }
 
 /// Heights of the parts of the Start menu:
-fn start_menu_parts(unit: f32, sm: &StartMenuSettings) -> [f32; 5] {
+fn start_menu_parts(unit: f32, sm: &StartMenuSettings, pins: usize) -> [f32; 5] {
     let shown = |hidden: bool, h: f32| if sm.enabled && hidden { 0.0 } else { h * unit };
     [
         shown(sm.hide_search, 9.0),
-        23.0 * unit,
-        shown(sm.hide_recommended, 14.0),
+        [0.0, 15.0, 23.0][pins.div_ceil(8).min(2)] * unit,
+        shown(sm.hide_recommended, if pins == 0 { 21.0 } else { 14.0 }),
         shown(sm.hide_all_apps, 17.0),
         shown(sm.hide_footer, 9.0),
     ]
 }
 
-fn start_menu_rect(screen: Rect, bar_h: f32, sm: &StartMenuSettings) -> Rect {
+fn start_menu_rect(screen: Rect, bar_h: f32, sm: &StartMenuSettings, pins: usize) -> Rect {
     let unit = screen.h / 100.0;
     let w = screen.w * start_menu_share(sm);
     let h = if sm.enabled && sm.size == "windows" && !sm.hide_all_apps {
         79.0 * unit
     } else {
-        7.0 * unit + start_menu_parts(unit, sm).iter().sum::<f32>()
+        7.0 * unit + start_menu_parts(unit, sm, pins).iter().sum::<f32>()
     };
     Rect::new(
         screen.x + (screen.w - w) / 2.0,
@@ -409,15 +478,31 @@ fn start_menu_share(sm: &StartMenuSettings) -> f32 {
     }
 }
 
-fn start_menu(c: &mut Canvas, screen: Rect, bar_h: f32, sm: &StartMenuSettings) {
+/// A file or app with its name beside it.
+fn entry(c: &mut Canvas, icon: Rect, text: Rect, named: Option<&Named>, example: bool) {
+    if let Some(named) = named {
+        picture(c, icon, named.icon.as_ref(), 0);
+        let size = text.h * 0.30;
+        let mut name = named.name.clone();
+        while c.text_width(&name, size, false) > text.w && name.chars().count() > 4 {
+            name = name.chars().take(name.chars().count() - 2).collect::<String>() + "…";
+        }
+        c.label(&name, text, size, TEXT, false, false);
+    } else if example {
+        c.fill(icon, TEXT2, 1.5);
+        c.fill(Rect::new(text.x, text.y + text.h * 0.36, text.w * 0.7, text.h * 0.28), TEXT2, 1.0);
+    }
+}
+
+fn start_menu(c: &mut Canvas, screen: Rect, bar_h: f32, sm: &StartMenuSettings, desk: &RealDesk) {
     let on = sm.enabled;
     let unit = screen.h / 100.0;
     let pad = 3.5 * unit;
-    let [search_h, pinned_h, rec_h, all_h, foot_h] = start_menu_parts(unit, sm);
+    let [search_h, pinned_h, rec_h, all_h, foot_h] = start_menu_parts(unit, sm, pins(desk));
     let (hide_search, hide_rec, hide_all, hide_foot) =
         (search_h == 0.0, rec_h == 0.0, all_h == 0.0, foot_h == 0.0);
     let share = start_menu_share(sm);
-    let panel = start_menu_rect(screen, bar_h, sm);
+    let panel = start_menu_rect(screen, bar_h, sm, pins(desk));
     let radius = if on {
         (f32::from(sm.corner_radius) * 0.55).min(16.0)
     } else {
@@ -462,63 +547,59 @@ fn start_menu(c: &mut Canvas, screen: Rect, bar_h: f32, sm: &StartMenuSettings) 
     let title = |c: &mut Canvas, text: &str, y: f32| {
         c.label(text, Rect::new(x, y, inner, 4.5 * unit), 7.0, TEXT, true, false);
     };
-    title(c, "Pinned", y);
     let columns = if share < 0.45 { 6 } else { 8 };
     let cell = inner / columns as f32;
     let icon = 5.4 * unit;
-    for index in 0..columns * 2 {
+    if pinned_h > 0.0 {
+        title(c, "Pinned", y);
+    }
+    let lines = if pinned_h > 20.0 * unit { 2 } else { 1 };
+    for index in 0..(columns * lines).min(pins(desk)) {
         let column = index % columns;
-        c.fill(
-            Rect::new(
-                x + column as f32 * cell + (cell - icon) / 2.0,
-                y + 6.0 * unit + (index / columns) as f32 * 8.0 * unit,
-                icon,
-                icon,
-            ),
-            ICONS[(index * 3 + 1) % ICONS.len()],
-            icon * 0.24,
+        let place = Rect::new(
+            x + column as f32 * cell + (cell - icon) / 2.0,
+            y + 6.0 * unit + (index / columns) as f32 * 8.0 * unit,
+            icon,
+            icon,
         );
+        let pin = desk.pins.as_ref().and_then(|pins| pins.get(index));
+        picture(c, place, pin.and_then(|pin| pin.icon.as_ref()), index * 3 + 1);
     }
     y += pinned_h;
     if !hide_rec {
         title(c, "Recommended", y);
-        for index in 0..2 {
-            let left = x + index as f32 * inner / 2.0;
-            c.fill(Rect::new(left, y + 6.5 * unit, 4.4 * unit, 4.4 * unit), TEXT2, 1.5);
-            c.fill(
-                Rect::new(left + 6.0 * unit, y + 7.8 * unit, inner * 0.28, 1.6 * unit),
-                TEXT2,
-                1.0,
-            );
+        for index in 0..if rec_h > 20.0 * unit { 4 } else { 2 } {
+            let (left, y) = (x + (index % 2) as f32 * inner / 2.0, y + (index / 2) as f32 * 7.0 * unit);
+            let icon = Rect::new(left, y + 6.0 * unit, 4.8 * unit, 4.8 * unit);
+            let text = Rect::new(left + 6.4 * unit, y + 5.6 * unit, inner / 2.0 - 8.0 * unit, 5.6 * unit);
+            entry(c, icon, text, desk.recent.get(index), desk.recent.is_empty());
         }
         y += rec_h;
     }
     if !hide_all {
         title(c, "All", y);
-        for index in 0..4 {
-            let tile = inner / 4.0;
-            c.fill(
-                Rect::new(
-                    x + index as f32 * tile + 0.6 * unit,
-                    y + 6.0 * unit,
-                    tile - 1.2 * unit,
-                    9.0 * unit,
-                ),
-                if on { SURFACE_ACTIVE } else { SURFACE_HI },
-                3.0,
+        let floor = panel.bottom() - foot_h - pad * 0.4;
+        let lines = (((floor - y - 5.0 * unit) / (13.0 * unit)) as usize).clamp(1, 3);
+        let tile = inner / 4.0;
+        let (tile_h, small) = (11.6 * unit, 4.2 * unit);
+        for index in 0..4 * lines {
+            let place = Rect::new(
+                x + (index % 4) as f32 * tile + 0.6 * unit,
+                y + 6.0 * unit + (index / 4) as f32 * 13.0 * unit,
+                tile - 1.2 * unit,
+                tile_h,
             );
+            c.fill_rgba(place, if on { SURFACE_ACTIVE } else { SURFACE_HI }, if on { 0.75 } else { 1.0 }, 1.6 * unit);
+            let (cx, cy) = (place.x + place.w / 2.0, place.y + place.h / 2.0);
             for dot in 0..4 {
-                c.fill(
-                    Rect::new(
-                        x + (index as f32 + 0.5) * tile - 3.4 * unit
-                            + (dot % 2) as f32 * 3.8 * unit,
-                        y + 7.0 * unit + (dot / 2) as f32 * 3.8 * unit,
-                        3.0 * unit,
-                        3.0 * unit,
-                    ),
-                    ICONS[(index + dot) % ICONS.len()],
-                    1.0,
+                let spot = Rect::new(
+                    cx + if dot % 2 == 0 { -small - 0.5 * unit } else { 0.5 * unit },
+                    cy + if dot / 2 == 0 { -small - 0.5 * unit } else { 0.5 * unit },
+                    small,
+                    small,
                 );
+                let app = (!desk.apps.is_empty()).then(|| &desk.apps[(index * 4 + dot) % desk.apps.len()]);
+                picture(c, spot, app.and_then(|app| app.icon.as_ref()), index + dot);
             }
         }
     }
@@ -553,7 +634,7 @@ mod tests {
                     ..StartMenuSettings::default()
                 };
                 for tab in 0..4 {
-                    let view = camera(tab, (width, height), screen, &sm, 1920.0);
+                    let view = camera(tab, (width, height), screen, &sm, 1920.0, 16);
                     let zoom = width / view.w;
                     assert!(zoom >= 0.999 && view.x >= -0.01 && view.y >= -0.01);
                     assert!(view.x + view.w <= width + 0.01);
@@ -567,7 +648,7 @@ mod tests {
                             && top + r.h * zoom <= height
                     };
                     if tab == DESKTOP_TAB_START_MENU {
-                        assert!(shown(start_menu_rect(screen, bar_h, &sm)), "{width}x{height} {size}");
+                        assert!(shown(start_menu_rect(screen, bar_h, &sm, 16)), "{width}x{height} {size}");
                     } else if tab == DESKTOP_TAB_STATS {
                         let screen = without_margin(screen, 1.0);
                         let bar_h = true_bar_height(screen, 1920.0);
@@ -592,8 +673,28 @@ mod tests {
         let screen = Rect::new(0.0, 0.0, 500.0, 400.0);
         let bar_h = true_bar_height(screen, 1920.0);
         assert!(bar_h * NEAR >= 48.0 * LEAST - 0.01);
-        let (left, ..) = bar_icons(Rect::new(0.0, 0.0, screen.w, bar_h));
+        let (left, ..) = bar_icons(Rect::new(0.0, 0.0, screen.w, bar_h), &RealDesk::default());
         assert!((172.0 + 340.0 + 24.0) * bar_h / 48.0 <= left);
+    }
+
+    #[test]
+    fn icons_stand_where_they_do_on_the_real_taskbar() {
+        use rutova_win::real_desk::BarButton;
+        let button = |x: f32| BarButton { start: x < 20.0, x, w: 44.0, icon: None };
+        let bar = Rect::new(10.0, 200.0, 600.0, 40.0);
+        let row = |first: f32, count: usize| (0..count).map(|at| button(first + at as f32 * 44.0)).collect::<Vec<_>>();
+        let mut desk = RealDesk { bar_wide: 1920.0, buttons: row(806.0, 7), ..RealDesk::default() };
+        let (left, size, gap, count) = bar_icons(bar, &desk);
+        let end = left + count as f32 * (size + gap) - gap;
+        assert_eq!(count, 7);
+        assert!((left - bar.x - (bar.right() - end)).abs() < 0.1);
+        desk.buttons = row(0.0, 24);
+        let (left, size, gap, count) = bar_icons(bar, &desk);
+        assert!(left < bar.x + 14.0 && left + count as f32 * (size + gap) <= bar.right());
+        desk.tray = Some((0.0, 206.0));
+        assert!(tray_on_left(&desk));
+        desk.tray = Some((1714.0, 206.0));
+        assert!(!tray_on_left(&desk));
     }
 
     #[test]
@@ -623,7 +724,7 @@ mod tests {
                     floating,
                     ..TaskbarSettings::default()
                 };
-                let (shapes, _) = bar_shapes(&tb, bar);
+                let (shapes, _) = bar_shapes(&tb, bar, &RealDesk::default());
                 assert!(!shapes.is_empty(), "{style}");
                 for shape in shapes {
                     assert!(shape.x >= bar.x && shape.right() <= bar.right(), "{style}");

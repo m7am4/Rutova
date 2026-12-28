@@ -542,7 +542,7 @@ impl State {
 
     /// What the file search should look for now.
     pub fn files_wanted(&self) -> Option<(String, FileKind)> {
-        let on = self.page == Page::Files && self.settings.files != "off";
+        let on = self.page == Page::Files;
         on.then(|| (self.line.text().trim().to_string(), FileKind::EVERY.get(self.filter).copied().unwrap_or_default()))
     }
 
@@ -716,7 +716,6 @@ impl State {
                 self.files = found.into_iter().map(|one| one.1).collect();
                 self.rows.extend((0..self.files.len()).map(Row::File));
             }
-            Page::Files if self.settings.files == "off" => self.rows.push(Row::Off),
             Page::Files => {
                 if self.files_for.as_ref().is_some_and(|asked| asked.0.is_empty()) && !self.files.is_empty() {
                     self.rows.push(Row::Heading("Changed Last"));
@@ -1061,7 +1060,6 @@ mod tests {
     #[test]
     fn screenshots_are_found_by_name_and_need_no_file_search() {
         let mut state = ready();
-        state.settings.files = "off".into();
         open(&mut state, "page:shots");
         assert!(state.rows.is_empty() && state.files_wanted().is_none());
         let shot = |name: &str| Found { path: format!("C:\\Shots\\{name}.png"), folder: false, changed: 5 };
@@ -1197,7 +1195,6 @@ mod tests {
     #[test]
     fn files_are_found_opened_and_looked_into() {
         let mut state = ready();
-        state.settings.files = "mine".into();
         let now = 1_798_000_000_000;
         write(&mut state, "report");
         state.picked = state.rows.iter().position(|row| *row == Row::AskFiles).unwrap();

@@ -387,9 +387,7 @@ impl State {
                 search(&self.items, text, &self.book, seconds(now), MOST_ROWS).into_iter().map(Row::Item),
             );
             self.rows.push(Row::Web);
-            if self.settings.files != "off" {
-                self.rows.push(Row::AskFiles);
-            }
+            self.rows.push(Row::AskFiles);
         }
         self.picked = self.first();
     }
@@ -1466,7 +1464,6 @@ pub mod tests {
     #[test]
     fn a_slash_looks_for_folders_and_an_exclamation_mark_on_the_web() {
         let mut state = ready();
-        state.settings.files = "mine".into();
         write(&mut state, "/games");
         assert_eq!((state.page, state.line.text()), (Page::Files, "games"));
         assert_eq!(state.files_wanted(), Some(("games".into(), FileKind::Folders)));

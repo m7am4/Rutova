@@ -17,6 +17,7 @@ use crate::online::{self, Card, Got, Need, REST};
 use crate::{focus, notes, scripts};
 use rutova_core::search::scripts::Script;
 use tools::Tools;
+use crate::grab::{Grab, STAND_IN};
 use crate::winkey::Listener;
 use rutova_core::search::winkey::SEARCH;
 use crate::finder::{self, Finder, Question, Scope};
@@ -297,6 +298,7 @@ pub struct Panel {
     listening: bool,
     watcher: Option<Watcher>,
     win_key: Option<Listener>,
+    grab: Option<Grab>,
 }
 
 fn down(key: VIRTUAL_KEY) -> bool {
@@ -431,6 +433,7 @@ impl Panel {
             wanted: Vec::new(),
             flying: Vec::new(),
             win_key: None,
+            grab: None,
             tools: Tools::default(),
             listening: false,
             watcher: None,
@@ -499,6 +502,7 @@ impl Panel {
     }
 
     fn release_hotkeys(&mut self) {
+        self.grab = None;
         unsafe {
             let _ = UnregisterHotKey(Some(self.window), OPEN_KEY);
             for at in 0..self.item_keys.len() {
@@ -514,8 +518,16 @@ impl Panel {
         }
         self.release_hotkeys();
         let open = parse_trigger_binding(&self.state.settings.shortcut);
-        let got = open.is_some_and(|key| self.register(OPEN_KEY, &key));
-        self.works = got;
+        self.works = open.is_some_and(|key| {
+            if self.register(OPEN_KEY, &key) {
+                return true;
+            }
+            let stand_in = TriggerBinding { kind: TriggerKind::Key(u32::from(STAND_IN)), ..key.clone() };
+            if self.register(OPEN_KEY, &stand_in) {
+                self.grab = Grab::start(&key);
+            }
+            self.grab.is_some()
+        });
         self.write_state();
         if !self.state.settings.win_key {
             self.win_key = None;
@@ -896,15 +908,8 @@ impl Panel {
 
     /// Starts, changes or ends the file search after the settings have changed.
     fn set_finder(&mut self) {
-        let files = self.state.settings.files.as_str();
-        if files == "off" {
-            self.finder = None;
-            self.asked_files = None;
-            let _ = std::fs::remove_file(self.store.folder().join("files.dat"));
-            return;
-        }
         let left_out: Vec<String> = self.state.book.left_out.iter().cloned().collect();
-        let scope = finder::scope(files == "whole", &left_out);
+        let scope = finder::scope(&left_out);
         match &mut self.finder {
             Some((finder, old)) if *old != scope => {
                 finder.change(scope.clone());

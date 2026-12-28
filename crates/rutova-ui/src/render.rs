@@ -53,6 +53,8 @@ pub struct View {
     pub wheel_icons: Vec<Option<Arc<Still>>>,
     pub wheel_hover: Option<usize>,
     pub wheel_picked: Option<usize>,
+    pub seen: Arc<desktop_preview::Seen>,
+    pub clock: (String, String),
     pub camera: desktop_preview::Camera,
     pub camera_moving: bool,
     pub screen_wide: f32,
@@ -122,6 +124,8 @@ impl Default for View {
             wheel_icons: Vec::new(),
             wheel_hover: None,
             wheel_picked: None,
+            seen: Arc::default(),
+            clock: ("10:24".into(), String::new()),
             camera: desktop_preview::Camera { x: 0.0, y: 0.0, w: 0.0 },
             camera_moving: false,
             screen_wide: 1920.0,
@@ -549,20 +553,43 @@ fn widget_strip(c: &mut Canvas, s: &Scene, v: &View) {
     if let Some(still) = &v.widget_preview {
         c.image_fit(still, inside, "fit");
     } else {
-        c.label("Pick a widget", stage, 11.5, QUIET, false, true);
+        c.symbol('\u{F246}', stage, 30.0, QUIET);
     }
     let text = Rect::new(info.x, info.y, info.w, 40.0);
-    c.label(&v.widget_preview_summary, text, 11.0, QUIET, false, false);
+    let empty = v.widget_preview.is_none();
+    let summary = if empty { "Click a widget to see it. Double-click adds it." } else { &v.widget_preview_summary };
+    c.label(summary, text, 11.0, QUIET, false, false);
     let below = Rect::new(info.x, info.bottom() - 24.0, info.w, 20.0);
     c.label(&v.widgets_error, below, 10.5, WHITE, false, false);
 }
 
-/// One of your widgets, or one app of the wheel, in the strip.
-pub fn widget_tile(c: &mut Canvas, r: Rect, v: &Component, state: &str) {
+/// A widget to add, only as a picture.
+pub fn catalog_tile(c: &mut Canvas, r: Rect, v: &Component, added: bool) {
     let radius = tiles::round(r.h);
     c.fill(r, mix(CARD, tiles::TILE, v.hover_t), radius);
     if let Some(image) = &v.image {
-        let mut place = Rect::new(r.x + 10.0, r.y + 7.0, r.w - 20.0, r.h - 36.0);
+        c.image_fit(image, Rect::new(r.x + 8.0, r.y + 8.0, r.w - 16.0, r.h - 16.0), "fit");
+    }
+    if added {
+        let (x, y) = (r.right() - 13.0, r.y + 13.0);
+        c.dot(x, y, 8.0, WHITE);
+        c.symbol('\u{E73E}', Rect::new(x - 8.0, y - 8.0, 16.0, 16.0), 9.0, INK);
+    }
+    if v.selected {
+        c.border(r, WHITE, 2.4, radius);
+    } else if v.focus {
+        c.border(r, WHITE, 1.4, radius);
+    }
+}
+
+/// One of your widgets, or one app of the wheel, in the strip.
+pub fn widget_tile(c: &mut Canvas, r: Rect, v: &Component, state: &str) {
+    let named = v.id == 440 || v.selected || !state.is_empty();
+    let radius = tiles::round(r.h);
+    c.fill(r, mix(CARD, tiles::TILE, v.hover_t), radius);
+    if let Some(image) = &v.image {
+        let below = if named { 36.0 } else { 14.0 };
+        let mut place = Rect::new(r.x + 10.0, r.y + 7.0, r.w - 20.0, r.h - below);
         if v.id == 440 {
             place = Rect::new(r.x + (r.w - 34.0) / 2.0, r.y + 16.0, 34.0, 34.0);
         }
@@ -571,7 +598,9 @@ pub fn widget_tile(c: &mut Canvas, r: Rect, v: &Component, state: &str) {
     let name = Rect::new(r.x + 8.0, r.bottom() - 27.0, r.w - 16.0, 20.0);
     let hidden = !state.is_empty();
     let text = if hidden { format!("{state} · {}", v.label) } else { v.label.clone() };
-    c.label(&text, name, 10.0, if hidden { QUIET } else { WHITE }, v.selected, true);
+    if named {
+        c.label(&text, name, 10.0, if hidden { QUIET } else { WHITE }, v.selected, true);
+    }
     if v.selected {
         c.border(r, WHITE, 2.4, radius);
     } else if v.focus {

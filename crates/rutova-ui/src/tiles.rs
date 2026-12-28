@@ -56,53 +56,55 @@ mod sign {
 struct Face {
     sign: char,
     name: &'static str,
-    on: &'static str,
-    off: &'static str,
+    /// The second line:
+    note: &'static str,
+    /// The setting hides something, and the switch shows whether it is there.
+    hides: bool,
 }
 
 fn face(id: i32) -> Option<Face> {
-    let (sign, name, on, off) = match id {
-        400 => (sign::BAR, "Taskbar", "On", "Off"),
-        416 => ('\u{E7C4}', "Floating", "On", "Off"),
-        417 => ('\u{E738}', "Top line", "Hidden", "Shown"),
-        420 => (sign::FULL, "Solid", "If maximized", "Off"),
-        425 => ('\u{E823}', "Clock seconds", "On", "Off"),
-        426 => ('\u{E962}', "Middle click", "Closes the app", "Off"),
-        462 => ('\u{E8A9}', "Start menu", "On", "Off"),
-        473 => ('\u{E823}', "Recommended", "Hidden", "Shown"),
-        474 => ('\u{E71D}', "All apps", "Hidden", "Shown"),
-        475 => (sign::SEARCH, "Search", "Hidden", "Shown"),
-        476 => (sign::BAR, "Bottom bar", "Hidden", "Shown"),
-        481 => ('\u{E9D9}', "PC stats", "On", "Off"),
-        484 => ('\u{E950}', "CPU", "On", "Off"),
-        485 => ('\u{E964}', "Memory", "On", "Off"),
-        486 => (sign::SCREEN, "Graphics", "On", "Off"),
-        487 => ('\u{E774}', "Network", "On", "Off"),
-        488 => ('\u{EDA2}', "Disk", "On", "Off"),
-        497 => ('\u{E73F}', "Compact", "On", "Off"),
-        498 => ('\u{E76B}', "Leave room", "On the left", "Off"),
-        430 => ('\u{F16A}', "App wheel", "On", "Off"),
-        435 => ('\u{E7C9}', "Flick", "Opens apps", "Off"),
-        436 => ('\u{E8A0}', "Edge button", "Shown", "Hidden"),
-        452 => ('\u{E7C4}', "If covered", "Hides", "Stays"),
-        453 => ('\u{E7FC}', "In games", "Hides", "Stays"),
-        500 => ('\u{ECA5}', "Show widgets", "On", "Off"),
-        516 => (sign::LOCK, "Lock in place", "On", "Off"),
-        147 => ('\u{E7E8}', "Start with Windows", "On", "Off"),
-        280 => (sign::KEYBOARD, "Keyboard shortcuts", "On", "Off"),
-        SEARCH_ON => (sign::SEARCH, "Search bar", "On", "Off"),
-        SEARCH_ONLINE => ('\u{E774}', "Online answers", "Weather, money, shares and translations", "Off"),
-        SEARCH_SOUND => ('\u{EA8F}', "Sound", "At the end", "Off"),
-        PHOTO_ENHANCE => ('\u{E790}', "Enhance picture", "On", "Off"),
-        MUSIC_MOVES => ('\u{E8D6}', "Move with music", "The wallpaper follows the beat", "Off"),
-        260 => (sign::MUTE, "Mute", "On", "Off"),
-        263 => (sign::SOUND, "Other sound", "Mutes it", "Off"),
-        264 => (sign::FULL, "Full screen", "Mutes it", "Off"),
-        160 => ('\u{E8B1}', "Shuffle", "On", "Off"),
-        161 => ('\u{E8EE}', "Repeat", "On", "Off"),
+    let (sign, name, note) = match id {
+        400 => (sign::BAR, "Taskbar", ""),
+        416 => ('\u{E7C4}', "Floating", ""),
+        417 => ('\u{E738}', "Top line", ""),
+        420 => (sign::FULL, "Solid", "If maximized"),
+        425 => ('\u{E823}', "Clock seconds", ""),
+        426 => ('\u{E962}', "Middle click", "Closes apps"),
+        462 => ('\u{E8A9}', "Start menu", ""),
+        473 => ('\u{E823}', "Recommended", ""),
+        474 => ('\u{E71D}', "All apps", ""),
+        475 => (sign::SEARCH, "Search", ""),
+        476 => (sign::BAR, "Bottom bar", ""),
+        481 => ('\u{E9D9}', "PC stats", ""),
+        484 => ('\u{E950}', "CPU", ""),
+        485 => ('\u{E964}', "Memory", ""),
+        486 => (sign::SCREEN, "Graphics", ""),
+        487 => ('\u{E774}', "Network", ""),
+        488 => ('\u{EDA2}', "Disk", ""),
+        497 => ('\u{E73F}', "Compact", ""),
+        498 => ('\u{E76B}', "Leave room", "On the left"),
+        430 => ('\u{F16A}', "App wheel", ""),
+        435 => ('\u{E7C9}', "Flick", "Opens apps"),
+        436 => ('\u{E8A0}', "Edge button", ""),
+        452 => ('\u{E7C4}', "Hide", "If covered"),
+        453 => ('\u{E7FC}', "Hide", "In games"),
+        500 => ('\u{ECA5}', "Show widgets", ""),
+        516 => (sign::LOCK, "Lock in place", ""),
+        147 => ('\u{E7E8}', "Start with Windows", ""),
+        280 => (sign::KEYBOARD, "Keyboard shortcuts", ""),
+        SEARCH_ON => (sign::SEARCH, "Search bar", ""),
+        SEARCH_ONLINE => ('\u{E774}', "Online answers", "Weather, money, shares and translations"),
+        SEARCH_SOUND => ('\u{EA8F}', "Sound", "At the end"),
+        PHOTO_ENHANCE => ('\u{E790}', "Enhance picture", ""),
+        MUSIC_MOVES => ('\u{E8D6}', "Move with music", "The wallpaper follows the beat"),
+        260 => (sign::MUTE, "Mute", ""),
+        263 => (sign::SOUND, "Mute", "On other sound"),
+        264 => (sign::FULL, "Mute", "In full screen"),
+        160 => ('\u{E8B1}', "Shuffle", ""),
+        161 => ('\u{E8EE}', "Repeat", ""),
         _ => return None,
     };
-    Some(Face { sign, name, on, off })
+    Some(Face { sign, name, note, hides: matches!(id, 417 | 473..=476) })
 }
 
 /// Name of a setting whose tile shows its value:
@@ -134,7 +136,6 @@ pub fn setting_name(id: i32) -> &'static str {
         SEARCH_ENGINE => "Web search",
         SEARCH_THEME => "Colours",
         SEARCH_KEEP => "Clipboard history",
-        SEARCH_FILES => "File search",
         SEARCH_GAP => "Space between windows",
         SEARCH_HYPER => "Hyper key",
         SEARCH_HYPER_KEYS => "Hyper key presses",
@@ -153,7 +154,6 @@ fn action_sign(id: i32, label: &str) -> Option<char> {
         UPDATE_BUTTON => sign::DOWN,
         ADJUST_BUTTON if label == "Done" => sign::CLOSE,
         ADJUST_BUTTON => sign::ADJUST,
-        135 => sign::UNDO,
         102 if label.starts_with("Pause") => sign::PAUSE,
         102 | 162 | 171 | 172 => sign::PLAY,
         103 | DESKTOP_UNDO_BUTTON => sign::UNDO,
@@ -268,7 +268,16 @@ pub fn button(c: &mut Canvas, r: Rect, v: &Component) {
     if (522..=527).contains(&v.id) {
         return colour(c, r, v);
     }
-    let on = if (v.primary && v.enabled) || v.id == UPDATE_BUTTON { 1.0 } else { v.on_t };
+    if (503..=507).contains(&v.id) || v.id == 539 || v.id == 545 {
+        return category(c, r, v);
+    }
+    let on = if (v.primary && v.enabled) || v.id == UPDATE_BUTTON {
+        1.0
+    } else if face(v.id).is_some() {
+        0.0
+    } else {
+        v.on_t
+    };
     let r = plate(c, r, v, on);
     let ink = inks(v, on);
     if let Some(sign) = bare_sign(v) {
@@ -281,12 +290,18 @@ pub fn button(c: &mut Canvas, r: Rect, v: &Component) {
         return;
     }
     if let Some(face) = face(v.id) {
-        let state = if v.selected { face.on } else { face.off };
+        let shown = if face.hides { 1.0 - v.on_t } else { v.on_t };
         if r.h >= 66.0 {
-            return tall(c, r, Some(face.sign), face.name, state, ink);
+            tall(c, r, Some(face.sign), face.name, face.note, ink);
+            switch(c, r.right() - SWITCH_W - 11.0, r.y + if r.h < 80.0 { 9.0 } else { 13.0 }, shown, v.enabled);
+            return;
         }
-        c.symbol(face.sign, Rect::new(r.x + 12.0, r.y, 18.0, r.h), 15.0, ink.0);
-        c.label(face.name, Rect::new(r.x + 38.0, r.y, r.w - 44.0, r.h), 11.5, ink.0, v.selected, false);
+        let x = if r.w < 170.0 { 12.0 } else { 38.0 };
+        if x > 30.0 {
+            c.symbol(face.sign, Rect::new(r.x + 12.0, r.y, 18.0, r.h), 15.0, ink.0);
+        }
+        c.label(face.name, Rect::new(r.x + x, r.y, r.w - x - SWITCH_W - 14.0, r.h), 11.0, ink.0, true, false);
+        switch(c, r.right() - SWITCH_W - 9.0, r.y + (r.h - SWITCH_H) / 2.0, shown, v.enabled);
         return;
     }
     let name = setting_name(v.id);
@@ -322,6 +337,64 @@ pub fn button(c: &mut Canvas, r: Rect, v: &Component) {
         c.label(&v.label, Rect::new(x + 24.0, r.y, r.right() - x - 26.0, r.h), size, ink.0, bold, false);
     } else {
         c.label(&v.label, Rect::new(r.x + 6.0, r.y, r.w - 12.0, r.h), size, ink.0, bold, true);
+    }
+}
+
+const SWITCH_W: f32 = 36.0;
+const SWITCH_H: f32 = 20.0;
+
+/// Slides from off to on.
+fn switch(c: &mut Canvas, x: f32, y: f32, on: f32, enabled: bool) {
+    let (track, knob) = if enabled {
+        (mix(0x26262A, WHITE, on), mix(0xC8C8CD, INK, on))
+    } else {
+        (0x2A2A2D, 0x6A6A6F)
+    };
+    c.fill(Rect::new(x, y, SWITCH_W, SWITCH_H), track, SWITCH_H / 2.0);
+    let side = SWITCH_H - 6.0;
+    c.dot(x + 3.0 + side / 2.0 + (SWITCH_W - 6.0 - side) * on, y + SWITCH_H / 2.0, side / 2.0, knob);
+}
+
+/// The kinds of widgets as pictures; the first one is made of the others.
+fn category(c: &mut Canvas, r: Rect, v: &Component) {
+    let r = plate(c, r, v, v.on_t);
+    let ink = inks(v, v.on_t).0;
+    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    if v.id == 539 {
+        for (at, id) in [545, 503, 504, 506].into_iter().enumerate() {
+            let (dx, dy) = ([-7.5, 7.5][at % 2], [-7.5, 7.5][at / 2]);
+            category_sign(c, id, x + dx, y + dy, 0.62, ink);
+        }
+    } else {
+        category_sign(c, v.id, x, y, 1.0, ink);
+    }
+}
+
+fn category_sign(c: &mut Canvas, id: i32, x: f32, y: f32, scale: f32, ink: u32) {
+    let sign = match id {
+        503 => '\u{E823}',
+        506 => '\u{E8D6}',
+        507 => '\u{E977}',
+        _ => ' ',
+    };
+    let at = |dx: f32, dy: f32, w: f32, h: f32| Rect::new(x + dx * scale, y + dy * scale, w * scale, h * scale);
+    match id {
+        504 => {
+            for index in 0..9 {
+                let (dx, dy) = ((index % 3 - 1) as f32 * 6.0, (index / 3 - 1) as f32 * 6.0);
+                c.dot(x + dx * scale, y + dy * scale, 1.9 * scale, ink);
+            }
+        }
+        505 => {
+            c.border(at(-9.0, -7.0, 18.0, 14.0), ink, 1.5, 4.0 * scale);
+            c.fill_rgba(at(-6.5, -4.5, 13.0, 4.5), ink, 0.45, 2.0 * scale);
+        }
+        545 => {
+            c.fill(at(-8.5, -8.5, 7.5, 7.5), ink, 2.2 * scale);
+            c.fill(at(1.0, -8.5, 7.5, 7.5), ink, 2.2 * scale);
+            c.fill(at(-8.5, 1.0, 17.0, 7.5), ink, 2.2 * scale);
+        }
+        _ => c.symbol(sign, at(-11.0, -11.0, 22.0, 22.0), 18.0 * scale, ink),
     }
 }
 

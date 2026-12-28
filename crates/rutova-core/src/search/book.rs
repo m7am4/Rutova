@@ -23,7 +23,6 @@ pub struct SearchSettings {
     pub engine: String,
     pub clipboard: bool,
     pub keep_days: u32,
-    pub files: String,
     pub gap: u32,
     pub theme: String,
     pub hyper: String,
@@ -37,7 +36,6 @@ pub struct SearchSettings {
 
 pub const KEEP: [(u32, &str); 4] = [(7, "1 week"), (30, "1 month"), (90, "3 months"), (365, "1 year")];
 
-pub const FILES: [(&str, &str); 3] = [("off", "Off"), ("mine", "My folder"), ("whole", "Whole PC")];
 pub const GAPS: [(u32, &str); 4] = [(0, "None"), (6, "Small"), (12, "Medium"), (20, "Large")];
 
 pub const HYPERS: [(&str, &str); 17] = [
@@ -85,7 +83,6 @@ impl Default for SearchSettings {
             engine: "google".into(),
             clipboard: true,
             keep_days: 90,
-            files: "mine".into(),
             gap: 0,
             theme: "dark".into(),
             hyper: "off".into(),
@@ -111,7 +108,6 @@ impl SearchSettings {
         value.set("engine", self.engine.as_str());
         value.set("clipboard", self.clipboard);
         value.set("keep_days", f64::from(self.keep_days));
-        value.set("files", self.files.as_str());
         value.set("gap", f64::from(self.gap));
         value.set("theme", self.theme.as_str());
         value.set("hyper", self.hyper.as_str());
@@ -137,9 +133,6 @@ impl SearchSettings {
         out.clipboard = read("clipboard", out.clipboard);
         if let Some(days) = KEEP.iter().find(|days| value.num_field("keep_days") == Some(f64::from(days.0))) {
             out.keep_days = days.0;
-        }
-        if let Some(files) = FILES.iter().find(|files| value.str_field("files") == Some(files.0)) {
-            out.files = files.0.into();
         }
         out.hyper_shift = read("hyper_shift", out.hyper_shift);
         out.focus_sound = read("focus_sound", out.focus_sound);

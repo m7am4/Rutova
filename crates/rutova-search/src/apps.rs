@@ -8,10 +8,6 @@ use std::collections::{BTreeSet, HashMap};
 use std::ffi::c_void;
 use windows::core::{Interface, GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HANDLE, SIZE, WAIT_OBJECT_0};
-use windows::Win32::Graphics::Gdi::{
-    DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    DIB_RGB_COLORS, HBITMAP,
-};
 use windows::Win32::Storage::EnhancedStorage::PKEY_Link_TargetParsingPath;
 use windows::Win32::Storage::FileSystem::{
     FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
@@ -225,77 +221,7 @@ pub fn list() -> Result<Vec<App>> {
     Ok(apps)
 }
 
-pub(crate) struct Bitmap(pub(crate) HBITMAP);
-
-impl Drop for Bitmap {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = DeleteObject(self.0.into());
-        }
-    }
-}
-
-/// Makes the picture ready for drawing:
-fn premultiply(pixels: &mut [u8]) {
-    if pixels.chunks_exact(4).all(|px| px[3] == 0) {
-        for px in pixels.chunks_exact_mut(4) {
-            px[3] = 255;
-        }
-        return;
-    }
-    let straight = pixels.chunks_exact(4).any(|px| px[..3].iter().any(|c| *c > px[3]));
-    if straight {
-        for px in pixels.chunks_exact_mut(4) {
-            let alpha = u16::from(px[3]);
-            for colour in &mut px[..3] {
-                *colour = ((u16::from(*colour) * alpha + 127) / 255) as u8;
-            }
-        }
-    }
-}
-
-pub(crate) fn to_still(bitmap: &Bitmap) -> Option<Still> {
-    let mut about = BITMAP::default();
-    let got = unsafe {
-        GetObjectW(bitmap.0.into(), size_of::<BITMAP>() as i32, Some(&mut about as *mut BITMAP as *mut c_void))
-    };
-    let (width, height) = (about.bmWidth, about.bmHeight.abs());
-    if got == 0 || !(1..=1024).contains(&width) || !(1..=1024).contains(&height) {
-        return None;
-    }
-    let mut info = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: width,
-            biHeight: -height,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let mut pixels = vec![0u8; (width * height * 4) as usize];
-    let lines = unsafe {
-        let screen = GetDC(None);
-        let lines = GetDIBits(
-            screen,
-            bitmap.0,
-            0,
-            height as u32,
-            Some(pixels.as_mut_ptr() as *mut c_void),
-            &mut info,
-            DIB_RGB_COLORS,
-        );
-        ReleaseDC(None, screen);
-        lines
-    };
-    if lines != height {
-        return None;
-    }
-    premultiply(&mut pixels);
-    Some(Still::new_premultiplied(width as u32, height as u32, pixels))
-}
+pub(crate) use rutova_win::shell_icons::{to_still, Bitmap};
 
 /// The icon of an app, or of a file when `target` is a path.
 pub fn icon(target: &str, size: u32) -> Option<Still> {
@@ -464,19 +390,6 @@ mod tests {
         add_file_names(&mut apps);
         assert_eq!(apps[0].item.words, ["winword"]);
         assert!(apps[1..].iter().all(|a| a.item.words.is_empty()));
-    }
-
-    #[test]
-    fn pictures_are_multiplied_once() {
-        let mut straight = [200, 100, 0, 128, 10, 10, 10, 0];
-        premultiply(&mut straight);
-        assert_eq!(straight, [100, 50, 0, 128, 0, 0, 0, 0]);
-        let mut ready = [100, 50, 0, 128];
-        premultiply(&mut ready);
-        assert_eq!(ready, [100, 50, 0, 128]);
-        let mut solid = [9, 8, 7, 0];
-        premultiply(&mut solid);
-        assert_eq!(solid, [9, 8, 7, 255]);
     }
 
     #[test]

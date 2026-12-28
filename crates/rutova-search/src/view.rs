@@ -637,7 +637,6 @@ impl View {
             }
             Row::Address(address) => (address.clone(), "Web", '\u{E774}'),
             Row::New => (state.new_label().to_string(), "", '\u{E710}'),
-            Row::Off if state.page == Page::Files => ("File search is off".to_string(), "Turn it on", '\u{E8B7}'),
             Row::Off if matches!(state.page, Page::Weather | Page::Translate) => {
                 ("Online answers are off".to_string(), "Turn it on", '\u{E774}')
             }

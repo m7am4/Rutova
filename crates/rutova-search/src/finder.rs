@@ -1649,14 +1649,12 @@ fn is_built_in(letter: char) -> bool {
     done.is_err() || size < 32 || !OUTSIDE.contains(&about[7])
 }
 
-/// The owner's folder, or all built-in drives.
-pub fn scope(whole: bool, left_out: &[String]) -> Scope {
+/// All built-in drives, or the owner's folder when there are none.
+pub fn scope(left_out: &[String]) -> Scope {
     let mut roots: Vec<PathBuf> = Vec::new();
-    if whole {
-        let drives = unsafe { GetLogicalDrives() };
-        let letters = (0..26u8).filter(|at| drives & 1 << at != 0).map(|at| char::from(b'A' + at));
-        roots.extend(letters.filter(|letter| is_built_in(*letter)).map(|letter| PathBuf::from(format!("{letter}:\\"))));
-    }
+    let drives = unsafe { GetLogicalDrives() };
+    let letters = (0..26u8).filter(|at| drives & 1 << at != 0).map(|at| char::from(b'A' + at));
+    roots.extend(letters.filter(|letter| is_built_in(*letter)).map(|letter| PathBuf::from(format!("{letter}:\\"))));
     if roots.is_empty() {
         roots.extend(home().map(PathBuf::from));
     }
@@ -2481,12 +2479,12 @@ mod tests {
 
     #[test]
     fn chooses_the_folders() {
-        let own = scope(false, &["C:\\x".to_string()]);
-        assert_eq!(own.roots, [PathBuf::from(home().unwrap())]);
-        assert_eq!(own.left_out, ["C:\\x"]);
-        assert!(!scope(true, &[]).roots.is_empty());
-        assert_ne!(mark(&own), mark(&scope(false, &[])));
-        assert_eq!(mark(&own), mark(&scope(false, &["c:\\X".to_string()])));
+        let whole = scope(&["C:\\x".to_string()]);
+        let home = PathBuf::from(home().unwrap());
+        assert!(whole.roots.iter().any(|root| home.starts_with(root)));
+        assert_eq!(whole.left_out, ["C:\\x"]);
+        assert_ne!(mark(&whole), mark(&scope(&[])));
+        assert_eq!(mark(&whole), mark(&scope(&["c:\\X".to_string()])));
     }
 
     #[test]
@@ -2527,7 +2525,7 @@ mod tests {
         for at in 0..if made_up { 30_000 } else { 0 } {
             tree.file(&format!("part {}\\folder {}\\a report {at}.txt", at % 30, at % 3_000), "");
         }
-        let scope = if made_up { tree.scope() } else { scope(false, &[]) };
+        let scope = if made_up { tree.scope() } else { scope(&[]) };
         println!("before: {:.1} MB", memory());
         let started = Instant::now();
         let test = tree.start_in(scope.clone(), Times { rest: Duration::from_secs(1), again: Duration::from_secs(120), ..LATER });

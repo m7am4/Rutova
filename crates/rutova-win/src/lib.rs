@@ -18,6 +18,8 @@ pub mod paths;
 pub mod process;
 pub mod qos;
 pub mod radial;
+pub mod key_recorder;
+pub mod real_desk;
 pub mod session;
 pub mod shell_icons;
 pub mod start_menu;

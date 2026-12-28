@@ -6,7 +6,7 @@ use crate::layout::{
     INSPECTOR_CLOSED, SETTINGS_TAB_BASE, WIDGETS_TAB_BASE, INSPECTOR_TAB_BASE, INSPECTOR_TAB_DISPLAY, LIBRARY_TILE_W, PAGE_DESKTOP,
     PLAYLIST_ROW_HEIGHT, UPDATE_BUTTON, UPDATE_CHECK,
     APP_FOLDER, COPIES_FOLDER, SETTINGS_FOLDER,
-    WALLPAPER_SOURCE_BASE, WGT_CATALOG_ROW_HEIGHT, ZOOM_IN_BUTTON,
+    WALLPAPER_SOURCE_BASE, WGT_CATALOG_COLUMNS, WGT_CATALOG_ROW_HEIGHT, ZOOM_IN_BUTTON,
     ZOOM_OUT_BUTTON,
 };
 use crate::library::{Library, LIMIT};
@@ -96,6 +96,8 @@ use windows::{core::BOOL, Win32::Foundation::COLORREF};
 mod accessibility;
 #[path = "search_page.rs"]
 mod search_page;
+#[path = "reset.rs"]
+mod reset;
 
 const COMPLETED_MESSAGE: u32 = WM_APP + 40;
 const PROGRESS_MESSAGE: u32 = WM_APP + 41;
@@ -107,6 +109,9 @@ const UPDATE_MESSAGE: u32 = WM_APP + 45;
 const OPEN_PAGE: u32 = WM_APP + 46;
 const UPDATE_STEP: u32 = WM_APP + 47;
 const SHOW_UPDATE: u32 = WM_APP + 48;
+const RECORDED_KEY: u32 = WM_APP + 49;
+const SEEN_MESSAGE: u32 = WM_APP + 50;
+const LOOK_AGAIN: Duration = Duration::from_secs(20);
 const WHEEL_STEP: f32 = 84.0;
 const TIMER_DESKTOP_DEBOUNCE: usize = 5;
 
@@ -127,7 +132,6 @@ const VISUAL_CONTRAST: i32 = 131;
 const VISUAL_SATURATION: i32 = 132;
 const VISUAL_HUE: i32 = 133;
 const VISUAL_SHARPNESS: i32 = 134;
-const VISUAL_RESET: i32 = 135;
 const SEARCH_BOX: i32 = 140;
 const SORT_COMBO: i32 = 141;
 const FAVORITE_BUTTON: i32 = 142;
@@ -300,7 +304,20 @@ const BTN_WGT_PARAM_BROWSE: i32 = 537;
 const BTN_WGT_PARAM_RESET: i32 = 538;
 const BTN_WGT_CAT_ALL: i32 = 539;
 
-/// Returns the fixed pixel row height for each list control.
+/// The catalogue of widgets shows several beside each other.
+fn list_columns(id: i32) -> i32 {
+    if id == LST_WGT_CATALOG { WGT_CATALOG_COLUMNS } else { 1 }
+}
+
+/// Place of an entry of a list from top to bottom, when `first` is at the top.
+fn list_cell(id: i32, rect: Rect, index: i32, first: f32) -> Rect {
+    let columns = list_columns(id);
+    let (w, h) = (rect.w / columns as f32, list_row_height(id));
+    let row = (index / columns) as f32 - first / columns as f32;
+    let gap = if columns > 1 { 8.0 } else { 4.0 };
+    Rect::new(rect.x + (index % columns) as f32 * w, rect.y + row * h, w - gap, h - gap)
+}
+
 fn list_sideways(id: i32) -> bool {
     matches!(id, LST_WGT_ACTIVE | RADIAL_ITEMS_LIST | LIBRARY_LIST)
 }
@@ -310,19 +327,20 @@ fn list_rows(id: i32, rect: Rect) -> i32 {
     let fitting = if list_sideways(id) {
         rect.w / LIBRARY_TILE_W
     } else {
-        rect.h / list_row_height(id)
+        rect.h / list_row_height(id) + 0.01
     };
-    (fitting as i32).max(1)
+    (fitting as i32).max(1) * list_columns(id)
 }
 
 /// Entry under a point, when `first` is the entry (or part of one) at the start of the list.
 fn list_entry_at(id: i32, rect: Rect, first: f32, x: f32, y: f32) -> i32 {
-    let entries = if list_sideways(id) {
-        (x - rect.x) / LIBRARY_TILE_W
-    } else {
-        (y - rect.y) / list_row_height(id)
-    };
-    (first + entries).floor() as i32
+    if list_sideways(id) {
+        return (first + (x - rect.x) / LIBRARY_TILE_W).floor() as i32;
+    }
+    let columns = list_columns(id);
+    let row = (first / columns as f32 + (y - rect.y) / list_row_height(id)).floor() as i32;
+    let column = ((x - rect.x) / rect.w.max(1.0) * columns as f32) as i32;
+    row * columns + column.clamp(0, columns - 1)
 }
 
 /// Tile of a strip, counted in entries from the start of the list.
@@ -675,6 +693,10 @@ struct App {
     accessibility_state: Arc<accessibility::AccessibilityState>,
     available_update: Option<UpdateInfo>,
     update_pending: Arc<Mutex<Option<Result<Option<UpdateInfo>>>>>,
+    seen: Arc<desktop_preview::Seen>,
+    seen_pending: Arc<Mutex<Option<desktop_preview::Seen>>>,
+    looked_at: Option<Instant>,
+    looking: bool,
     update_step: Arc<Mutex<render::UpdateStep>>,
     update_stop: Arc<AtomicBool>,
     update_modal_open: bool,
@@ -698,6 +720,14 @@ thread_local! {
 
 pub(super) fn ui_active() -> bool {
     UI_ACTIVE.with(|active| active.get())
+}
+
+/// Like `clamp_list_scroll`, for a list with several entries in a row.
+fn list_top(id: i32, top: i32, selected: i32, count: usize, visible: i32) -> i32 {
+    let columns = list_columns(id);
+    let lines = count.div_ceil(columns as usize);
+    let picked = if selected < 0 { -1 } else { selected / columns };
+    clamp_list_scroll(top / columns, picked, lines, visible / columns) * columns
 }
 
 fn clamp_list_scroll(top: i32, selected: i32, item_count: usize, visible_rows: i32) -> i32 {
@@ -1049,6 +1079,10 @@ impl App {
             accessibility_state: accessibility_state.clone(),
             available_update: updates::load_state().available,
             update_pending: Arc::new(Mutex::new(None)),
+            seen: Arc::default(),
+            seen_pending: Arc::default(),
+            looked_at: None,
+            looking: false,
             update_step: Arc::new(Mutex::new(render::UpdateStep::Ready)),
             update_stop: Arc::default(),
             update_modal_open: false,
@@ -1130,6 +1164,7 @@ impl App {
         self.read_still_branding();
         self.place();
         self.size_window(None);
+        self.refresh_zoom();
         self.place();
         let mut wr = RECT::default();
         let mut cr = RECT::default();
@@ -1334,7 +1369,7 @@ fn control_specs() -> Vec<(Kind, &'static str, i32)> {
         (Kind::Slider, "", VISUAL_SATURATION),
         (Kind::Slider, "", VISUAL_HUE),
         (Kind::Slider, "", VISUAL_SHARPNESS),
-        (Kind::Button, "Reset picture", VISUAL_RESET),
+        (Kind::Button, "Reset", layout::RESET_BUTTON),
         (Kind::Button, "All", FILTER_ALL),
         (Kind::Button, "Favorites", FILTER_FAVORITES),
         (Kind::Button, "Pinned", FILTER_PINNED),
@@ -1359,7 +1394,6 @@ fn control_specs() -> Vec<(Kind, &'static str, i32)> {
         (Kind::Button, "Only the bar", layout::SEARCH_COMPACT),
         (Kind::Combo, "", layout::SEARCH_ENGINE),
         (Kind::Combo, "", layout::SEARCH_KEEP),
-        (Kind::Combo, "", layout::SEARCH_FILES),
         (Kind::Combo, "", layout::SEARCH_GAP),
         (Kind::Button, "Search bar", layout::SEARCH_TAB_BASE),
         (Kind::Button, "Tools", layout::SEARCH_TAB_BASE + 1),
@@ -1804,6 +1838,7 @@ impl App {
             (ADJUST_BUTTON, "Open or close the picture, motion and sound options"),
             (DESKTOP_APPLY_BUTTON, "Use the previewed changes on the desktop"),
             (DESKTOP_UNDO_BUTTON, "Go back to what is on the desktop now"),
+            (layout::RESET_BUTTON, "Set this section back to how it was at first"),
             (CHK_TB_ENABLED, "Enable custom taskbar"),
             (BTN_TB_RESTORE, "Reset taskbar to default"),
             (BTN_TB_STYLE_BASE, "Clear taskbar style"),
@@ -1834,7 +1869,7 @@ impl App {
             (CMB_RADIAL_ADD_PRESET, "Add something that comes with Windows"),
             (BTN_RADIAL_ITEM_UP, "Move selected shortcut earlier"),
             (BTN_RADIAL_ITEM_REMOVE, "Remove selected shortcut"),
-            (BTN_RADIAL_RESET, "Reset the wheel to its first apps"),
+            (BTN_RADIAL_RESET, "Set the wheel back to its first apps and options"),
             (BTN_DESKTOP_TAB_TB, "Taskbar customization settings"),
             (BTN_DESKTOP_TAB_STATS, "Left-side taskbar live hardware telemetry settings"),
             (BTN_DESKTOP_TAB_SM, "Start Menu transparency and layout settings"),
@@ -1882,7 +1917,6 @@ impl App {
             (layout::SEARCH_COMPACT, "Show only the bar before you type"),
             (layout::SEARCH_ENGINE, "Website for web searches"),
             (layout::SEARCH_KEEP, "How long the search bar keeps what you copy"),
-            (layout::SEARCH_FILES, "Which files the search bar can find"),
             (layout::SEARCH_GAP, "Space between windows that Rutova places"),
             (layout::SEARCH_THEME, "Colours of the search bar, notes and focus"),
             (layout::SEARCH_HYPER, "One key that counts as several together"),
@@ -1938,8 +1972,9 @@ impl App {
         }
     }
 
-    fn px(&self, value: i32) -> i32 {
-        (value * self.dpi as i32 + 48) / 96
+    /// Without the zoom of the interface.
+    fn system_px(&self, value: i32) -> i32 {
+        (value * self.system_dpi.max(96) as i32 + 48) / 96
     }
 
     fn work_area(&self) -> RECT {
@@ -1954,20 +1989,17 @@ impl App {
         info.rcWork
     }
 
-    /// Enlarges the interface to suit the screen, plus the steps chosen with - and +.
+    /// Enlarges the interface to suit the window, plus the steps chosen with - and +.
     fn refresh_zoom(&mut self) {
-        let work = self.work_area();
+        let mut client = RECT::default();
+        if unsafe { GetClientRect(self.window, &mut client) }.is_err() || client.right <= 0 || client.bottom <= 0 {
+            return;
+        }
         let scale = 96.0 / self.system_dpi.max(96) as f32;
-        let (low, automatic, high) = zoom_range(
-            (work.right - work.left) as f32 * scale,
-            (work.bottom - work.top) as f32 * scale,
-        );
+        let (low, automatic, high) = zoom_range(client.right as f32 * scale, client.bottom as f32 * scale);
         let zoom = if self.still_capture {
             1.0
         } else {
-            let below = ((automatic - low) / ZOOM_STEP).ceil() as i32;
-            let above = ((high - automatic) / ZOOM_STEP).ceil() as i32;
-            self.zoom_steps = self.zoom_steps.clamp(-below, above);
             (automatic + self.zoom_steps as f32 * ZOOM_STEP).clamp(low, high)
         };
         self.dpi = (self.system_dpi as f32 * zoom).round() as u32;
@@ -1992,8 +2024,12 @@ impl App {
 
     /// `None` goes back to the automatic size.
     fn change_zoom(&mut self, step: Option<i32>) {
+        let before = (self.zoom_steps, self.dpi);
         self.zoom_steps = step.map_or(0, |step| self.zoom_steps + step);
         self.refresh_zoom();
+        if step.is_some() && self.dpi == before.1 {
+            self.zoom_steps = before.0;
+        }
         let mut saved = Json::object();
         saved.set("schema", 1).set("zoom_steps", self.zoom_steps);
         let _ = fileio::write_json(&self.zoom_file(), &saved);
@@ -2140,7 +2176,7 @@ impl App {
         }
         let resize = spot == DeskSpot::Corner;
         if let Some(w) = self.widgets.widgets.get(index) {
-            if resize || (!w.locked && !self.widgets.global_locked) {
+            if !w.locked && !self.widgets.global_locked {
                 self.desk_drag = Some(DeskDrag {
                     index,
                     mouse: (x, y),
@@ -2328,6 +2364,17 @@ impl App {
         self.widgets_changed();
     }
 
+    /// A lock works at once, without the other changes that wait for Apply.
+    fn apply_locks(&mut self) {
+        if copy_locks(&self.widgets, &mut self.applied_widgets) {
+            self.save_widgets();
+            if self.applied_widgets.any_active() {
+                self.job("widgets-config", false);
+            }
+        }
+        self.widgets_changed();
+    }
+
     fn undo_widgets(&mut self) {
         self.widgets_error.clear();
         self.widgets = self.applied_widgets.clone();
@@ -2411,7 +2458,7 @@ impl App {
     fn follow_with_camera(&mut self, view: &mut View) {
         let window = (self.scene.stage.w, self.scene.stage.h);
         view.screen_wide = self.primary_work_area_dip().2 as f32;
-        let to = desktop_preview::camera(self.desktop_tab, window, self.scene.preview, &view.start_menu, view.screen_wide);
+        let to = desktop_preview::camera(self.desktop_tab, window, self.scene.preview, &view.start_menu, view.screen_wide, desktop_preview::pins(&self.seen.desk));
         let targets = [to.x, to.y, to.w];
         if self.camera_window != window {
             self.camera_window = window;
@@ -2516,13 +2563,13 @@ impl App {
             if let Some(widget) = self.controls.get_mut(&id) {
                 if widget.rect.h > 0.0 && row_h > 0.0 {
                     let rows = list_rows(id, widget.rect);
-                    widget.top =
-                        clamp_list_scroll(widget.top, widget.selected, widget.items.len(), rows);
+                    widget.top = list_top(id, widget.top, widget.selected, widget.items.len(), rows);
                 }
             }
         }
         self.show_widget_option();
         self.show_search_controls();
+        self.look_at_desk();
         if self.page == layout::PAGE_WIDGETS {
             self.ensure_wgt_previews();
         } else if !self.wgt_desk.is_empty() || !self.wgt_thumbs.is_empty() || self.wgt_preview_still.is_some() {
@@ -2547,6 +2594,59 @@ impl App {
     }
 
     /// `asked`:
+    /// Reads the real taskbar, Start and wallpaper for the previews.
+    fn look_at_desk(&mut self) {
+        let wanted = matches!(self.page, PAGE_DESKTOP | layout::PAGE_WIDGETS);
+        let private = self.still_capture && std::env::var_os("RUTOVA_CAPTURE_REAL").is_none();
+        if !wanted || private || self.looking || self.looked_at.is_some_and(|at| at.elapsed() < LOOK_AGAIN) {
+            return;
+        }
+        self.looking = true;
+        let ours = self.running && !self.current_asset.is_empty();
+        let poster = ours
+            .then(|| self.library.find(&self.current_asset))
+            .flatten()
+            .map(|index| PathBuf::from(text(&self.library.entries[index], "poster", "")));
+        let (raw, slot, hud) = (self.window.0 as isize, Arc::clone(&self.seen_pending), self.taskbar_hud.clone());
+        let read = move || {
+            let mut telemetry = rutova_win::telemetry::SystemTelemetry::new();
+            telemetry.sample(&hud);
+            let picture = if ours { poster } else { rutova_win::real_desk::windows_wallpaper() };
+            let wallpaper = picture.and_then(|path| imaging::read_still(&path, 1280, 720).ok()).map(Arc::new);
+            let desk = rutova_win::real_desk::read();
+            desktop_preview::Seen { desk, wallpaper, sample: Some(telemetry.sample(&hud)) }
+        };
+        if self.still_capture {
+            self.seen = Arc::new(read());
+            self.looked_at = Some(Instant::now());
+            self.looking = false;
+            return;
+        }
+        std::thread::spawn(move || {
+            let seen = read();
+            if let Ok(mut place) = slot.lock() {
+                *place = Some(seen);
+            }
+            let _ = unsafe { PostMessageW(Some(HWND(raw as *mut _)), SEEN_MESSAGE, WPARAM(0), LPARAM(0)) };
+        });
+    }
+
+    fn take_seen(&mut self) {
+        self.looking = false;
+        self.looked_at = Some(Instant::now());
+        let Some(new) = self.seen_pending.lock().ok().and_then(|mut place| place.take()) else {
+            return;
+        };
+        let old = std::mem::replace(&mut self.seen, Arc::new(new));
+        let desk = &old.desk;
+        let named = desk.pins.iter().flatten().chain(&desk.apps).chain(&desk.recent).map(|one| &one.icon);
+        let icons = desk.buttons.iter().map(|button| &button.icon).chain(named);
+        for still in icons.chain([&old.wallpaper]).flatten() {
+            self.canvas.remove_image(still.id);
+        }
+        self.repaint();
+    }
+
     fn spawn_update_check(&self, asked: bool) {
         let hwnd_raw = self.window.0 as isize;
         let slot = Arc::clone(&self.update_pending);
@@ -2853,17 +2953,9 @@ impl App {
     }
 
     fn inspected_catalog_entry(&self) -> Option<&'static rutova_core::widgets::WidgetCatalogEntry> {
-        let sel = self
-            .control(LST_WGT_CATALOG)
-            .map(|w| w.selected)
-            .unwrap_or(0);
-        let idx = if sel >= 0 {
-            self.wgt_catalog_view.get(sel as usize).copied()
-        } else {
-            self.wgt_catalog_view.first().copied()
-        };
-        idx.and_then(|i| WIDGET_CATALOG.get(i))
-            .or_else(|| WIDGET_CATALOG.first())
+        let picked = self.control(LST_WGT_CATALOG).map_or(-1, |w| w.selected);
+        let index = self.wgt_catalog_view.get(usize::try_from(picked).ok()?)?;
+        WIDGET_CATALOG.get(*index)
     }
 
     /// Lazily generates visible catalog/active thumbnails and right-pane Hero Preview only on Widgets page.
@@ -2899,7 +2991,8 @@ impl App {
             .collect();
         for entry in needed {
             if !self.wgt_thumbs.contains_key(entry.slug) {
-                if let Some(still) = render_widget_preview_still(entry, None, 1.0) {
+                let new = WidgetInstance::from_catalog(entry, String::new(), 0, 0);
+                if let Some(still) = render_widget_cutout(entry, &new, 1.0) {
                     self.wgt_thumbs.insert(entry.slug, Arc::new(still));
                 }
             }
@@ -2997,6 +3090,8 @@ impl App {
         self.thumbnail = None;
         self.preview_path.clear();
         self.clear_widget_previews();
+        self.seen = Arc::default();
+        self.looked_at = None;
         self.still_dirty = true;
         self.canvas.release_render_target();
         rutova_win::process::trim_working_set();
@@ -3027,11 +3122,10 @@ impl App {
                 widget.selected = if prev_sel >= 0 && (prev_sel as usize) < widget.items.len() {
                     prev_sel
                 } else {
-                    0
+                    -1
                 };
                 let rows = list_rows(LST_WGT_CATALOG, widget.rect);
-                let max_top = (widget.items.len() as i32 - rows).max(0);
-                widget.top = prev_top.clamp(0, max_top);
+                widget.top = list_top(LST_WGT_CATALOG, prev_top, -1, widget.items.len(), rows);
             }
         }
     }
@@ -3293,15 +3387,22 @@ impl App {
 }
 impl App {
     fn size_window(&mut self, position: Option<RECT>) {
-        self.size_window_to(position, 1580, 900);
+        let work = self.work_area();
+        let scale = 96.0 / self.system_dpi.max(96) as f32;
+        let share = |size: i32, part: f32, least: f32| (size as f32 * scale * part).max(least) as i32;
+        self.size_window_to(
+            position,
+            share(work.right - work.left, 0.74, layout::MIN_W),
+            share(work.bottom - work.top, 0.80, layout::MIN_H),
+        );
     }
 
     fn size_window_to(&mut self, position: Option<RECT>, client_w: i32, client_h: i32) {
         let mut bounds = RECT {
             left: 0,
             top: 0,
-            right: self.px(client_w),
-            bottom: self.px(client_h),
+            right: self.system_px(client_w),
+            bottom: self.system_px(client_h),
         };
         let style = unsafe { GetWindowLongPtrW(self.window, GWL_STYLE) } as u32;
         let _ = adjust_window_rect_ex_for_dpi(
@@ -3424,7 +3525,6 @@ impl App {
             .unwrap_or(-1);
         let has_preview = self.preview.is_object();
         let speed_modified = self.settings.rate_milli != 1000;
-        let visual_modified = self.settings.visual.values.iter().any(|&v| v != 0);
         for widget in self.controls.values_mut() {
             widget.enabled = available;
         }
@@ -3460,9 +3560,6 @@ impl App {
         }
         if let Some(widget) = self.control_mut(SPEED_RESET) {
             widget.enabled = available && speed_modified;
-        }
-        if let Some(widget) = self.control_mut(VISUAL_RESET) {
-            widget.enabled = available && visual_modified;
         }
         if let Some(widget) = self.control_mut(PLAYLIST_COMBO) {
             widget.enabled = available && playlist_len > 0;
@@ -4838,6 +4935,18 @@ impl App {
                 .control(RADIAL_ITEMS_LIST)
                 .and_then(|list| usize::try_from(list.selected).ok());
         }
+        if matches!(self.page, PAGE_DESKTOP | layout::PAGE_WIDGETS) {
+            view.seen = Arc::clone(&self.seen);
+            if self.looked_at.is_some() {
+                view.clock = rutova_win::real_desk::clock();
+            }
+            if self.seen.wallpaper.is_some() {
+                view.preview = self.seen.wallpaper.clone();
+                if !self.running || self.current_asset.is_empty() {
+                    view.fit = "fill".into();
+                }
+            }
+        }
         view.on_desktop = self.running && !self.path.is_empty() && self.path == self.current_asset;
         if self.page == layout::PAGE_WIDGETS {
             view.desk_ratio = self.desk_ratio();
@@ -5019,7 +5128,6 @@ impl App {
             }
             Kind::List => {
                 self.canvas.clip(rect);
-                let row = list_row_height(widget.id);
                 let list_focused = component.focus;
                 let sideways = list_sideways(widget.id);
                 let rows = list_rows(widget.id, rect);
@@ -5042,17 +5150,14 @@ impl App {
                 let first = self
                     .motion
                     .at((widget.id, -1, Part::List), widget.top.max(0) as f32);
-                for index in first.floor() as i32..widget.items.len() as i32 {
+                let columns = list_columns(widget.id);
+                let start = (first / columns as f32).floor() as i32 * columns;
+                for index in start..widget.items.len() as i32 {
                     let step = index as f32 - first;
-                    let y = rect.y + step * row;
-                    if if sideways { step * LIBRARY_TILE_W >= rect.w - 30.0 } else { y >= rect.bottom() } {
+                    let item = if sideways { strip_tile(rect, step) } else { list_cell(widget.id, rect, index, first) };
+                    if if sideways { step * LIBRARY_TILE_W >= rect.w - 30.0 } else { item.y >= rect.bottom() } {
                         break;
                     }
-                    let item = if sideways {
-                        strip_tile(rect, step)
-                    } else {
-                        Rect::new(rect.x, y, rect.w - 4.0, row - 4.0)
-                    };
                     component.selected = index == widget.selected;
                     component.focus = list_focused && component.selected;
                     component.hover = self.hovered == widget.id && index == self.hovered_item;
@@ -5125,75 +5230,11 @@ impl App {
                             .and_then(|item| self.radial_icons.get_or_load(item));
                         render::widget_tile(&mut self.canvas, item, &component, "");
                     } else if widget.id == LST_WGT_CATALOG {
-                        let picked = component.selected;
-                        let fill = if picked { WHITE } else { mix(CARD, tiles::TILE, component.hover_t) };
-                        self.canvas.fill(item, fill, tiles::round(item.h));
-                        let thumb_w = 96.0;
-                        let thumb_box = Rect::new(item.x + 7.0, item.y + 7.0, thumb_w, item.h - 14.0);
-                        self.canvas.fill(thumb_box, tiles::HOLLOW, 15.0);
-                        let (title, subtitle, badge, slug_opt) = match self
-                            .wgt_catalog_view
-                            .get(index as usize)
-                            .and_then(|&entry| WIDGET_CATALOG.get(entry))
-                        {
-                            Some(entry) => {
-                                let added = self
-                                    .widgets
-                                    .widgets
-                                    .iter()
-                                    .any(|w| w.kind == entry.slug && w.enabled);
-                                (
-                                    entry.name.to_string(),
-                                    entry.summary.to_string(),
-                                    if added { "Added" } else { "" },
-                                    Some(entry.slug),
-                                )
-                            }
-                            None => (component.label.clone(), String::new(), "", None),
-                        };
-                        if let Some(still) = slug_opt.and_then(|s| self.wgt_thumbs.get(s)) {
-                            self.canvas.image_fit(
-                                still,
-                                Rect::new(
-                                    thumb_box.x + 4.0,
-                                    thumb_box.y + 3.0,
-                                    thumb_box.w - 8.0,
-                                    thumb_box.h - 6.0,
-                                ),
-                                "fit",
-                            );
-                        }
-                        let tx = thumb_box.right() + 14.0;
-                        let badge_w = if badge.is_empty() { 0.0 } else { 56.0 };
-                        let tw = (item.right() - tx - badge_w - 8.0).max(40.0);
-                        let title_y = item.y + (item.h - 42.0) / 2.0;
-                        let sub_y = title_y + 22.0;
-                        self.canvas.label(
-                            &title,
-                            Rect::new(tx, title_y, tw, 21.0),
-                            12.5,
-                            if picked { tiles::INK } else { WHITE },
-                            true,
-                            false,
-                        );
-                        self.canvas.label(
-                            &subtitle,
-                            Rect::new(tx, sub_y, (item.right() - tx - 10.0).max(40.0), 19.0),
-                            10.5,
-                            if picked { 0x505055 } else { tiles::QUIET },
-                            false,
-                            false,
-                        );
-                        if !badge.is_empty() {
-                            self.canvas.label(
-                                badge,
-                                Rect::new(item.right() - badge_w - 8.0, title_y, badge_w, 21.0),
-                                10.0,
-                                if picked { tiles::INK } else { WHITE },
-                                true,
-                                true,
-                            );
-                        }
+                        let entry = self.wgt_catalog_view.get(index as usize).and_then(|&entry| WIDGET_CATALOG.get(entry));
+                        component.image = entry.and_then(|entry| self.wgt_thumbs.get(entry.slug)).cloned();
+                        let added = entry
+                            .is_some_and(|entry| self.widgets.widgets.iter().any(|w| w.kind == entry.slug && w.enabled));
+                        render::catalog_tile(&mut self.canvas, item, &component, added);
                     } else {
                         let picked = component.selected;
                         let fill = if picked { WHITE } else { mix(CARD, tiles::TILE, component.hover_t) };
@@ -5382,7 +5423,7 @@ impl App {
                 let picked = if component.selected { 1.0 } else { 0.0 };
                 component.on_t = self.motion.at((widget.id, -1, Part::On), picked);
                 if tiles::is_style(widget.id) {
-                    component.image = self.preview_bitmap.clone();
+                    component.image = self.seen.wallpaper.clone().or_else(|| self.preview_bitmap.clone());
                 }
                 if tiles::is_screen(widget.id) {
                     component.image = self.screen_picture(widget.id);
@@ -6008,8 +6049,8 @@ impl App {
                 let mut bounds = RECT {
                     left: 0,
                     top: 0,
-                    right: self.px(layout::MIN_W as i32),
-                    bottom: self.px(layout::MIN_H as i32),
+                    right: self.system_px(layout::MIN_W as i32),
+                    bottom: self.system_px(layout::MIN_H as i32),
                 };
                 let style = unsafe { GetWindowLongPtrW(self.window, GWL_STYLE) } as u32;
                 let ok = adjust_window_rect_ex_for_dpi(
@@ -6023,8 +6064,8 @@ impl App {
                     limits.ptMinTrackSize.x = bounds.right - bounds.left;
                     limits.ptMinTrackSize.y = bounds.bottom - bounds.top;
                 } else {
-                    limits.ptMinTrackSize.x = self.px(layout::MIN_W as i32) + 16;
-                    limits.ptMinTrackSize.y = self.px(layout::MIN_H as i32) + 39;
+                    limits.ptMinTrackSize.x = self.system_px(layout::MIN_W as i32) + 16;
+                    limits.ptMinTrackSize.y = self.system_px(layout::MIN_H as i32) + 39;
                 }
                 LRESULT(0)
             }
@@ -6033,6 +6074,7 @@ impl App {
                     self.on_minimized();
                 } else {
                     self.minimized = false;
+                    self.refresh_zoom();
                     self.place();
                     if self.initialized && self.still_dirty && !self.busy {
                         self.job("preview-still", false);
@@ -6206,7 +6248,8 @@ impl App {
                 if self.recording_radial_trigger {
                     self.handle_radial_record_key(w.0 as u32);
                 } else if self.search.recording {
-                    self.search_record_key(w.0 as u32);
+                    let held = self.current_modifiers();
+                    self.search_record_key(w.0 as u32, held);
                 } else {
                     self.key(w.0 as u32);
                 }
@@ -6219,7 +6262,8 @@ impl App {
                     self.handle_radial_record_key(w.0 as u32);
                     LRESULT(0)
                 } else if self.search.recording {
-                    self.search_record_key(w.0 as u32);
+                    let held = self.current_modifiers();
+                    self.search_record_key(w.0 as u32, held);
                     LRESULT(0)
                 } else {
                     unsafe { DefWindowProcW(hwnd, message, w, l) }
@@ -6252,6 +6296,7 @@ impl App {
                     if self.page == layout::PAGE_SEARCH {
                         self.reload_search();
                     }
+                    self.look_at_desk();
                     if self.available_update.is_none() {
                         self.spawn_update_check(false);
                     }
@@ -6297,6 +6342,16 @@ impl App {
                     }
                 }
                 self.repaint();
+                LRESULT(0)
+            }
+            SEEN_MESSAGE => {
+                self.take_seen();
+                LRESULT(0)
+            }
+            RECORDED_KEY => {
+                if self.search.recording {
+                    self.search_record_key(w.0 as u32, rutova_win::key_recorder::modifiers(l.0 as usize));
+                }
                 LRESULT(0)
             }
             OPEN_PAGE => {
@@ -6716,12 +6771,6 @@ impl App {
             }
             return;
         }
-        if id == VISUAL_RESET {
-            self.settings.visual.values = [0; 5];
-            self.set_controls();
-            self.live_settings();
-            return;
-        }
         if id == LIBRARY_LIST && (notification == LBN_SELCHANGE || notification == LBN_DBLCLK) {
             if let Some(index) = self.selected_library() {
                 self.select_library(index, notification == LBN_DBLCLK);
@@ -6755,7 +6804,6 @@ impl App {
             match id {
                 layout::SEARCH_ENGINE => self.search_engine_picked(index),
                 layout::SEARCH_KEEP => self.search_keep_picked(index),
-                layout::SEARCH_FILES => self.search_files_picked(index),
                 layout::SEARCH_GAP => self.search_gap_picked(index),
                 layout::SEARCH_THEME..=layout::SEARCH_HYPER_TAP | layout::SEARCH_SNOOZE => self.search_tool_picked(id, index),
                 OPTIMIZER_PRESET => {
@@ -6999,6 +7047,10 @@ impl App {
             }
             if id == ZOOM_IN_BUTTON || id == ZOOM_OUT_BUTTON {
                 self.change_zoom(Some(if id == ZOOM_IN_BUTTON { 1 } else { -1 }));
+                return;
+            }
+            if id == layout::RESET_BUTTON {
+                self.reset_section();
                 return;
             }
             if self.page == layout::PAGE_WIDGETS && id == DESKTOP_APPLY_BUTTON {
@@ -7587,17 +7639,22 @@ impl App {
         } else {
             (VK_UP.0 as u32, VK_DOWN.0 as u32)
         };
-        if widget.kind == Kind::List && (key == back || key == forward) {
+        let columns = list_columns(widget.id);
+        let step = if key == back {
+            -columns
+        } else if key == forward {
+            columns
+        } else if columns > 1 && key == VK_LEFT.0 as u32 {
+            -1
+        } else {
+            i32::from(columns > 1 && key == VK_RIGHT.0 as u32)
+        };
+        if widget.kind == Kind::List && step != 0 {
             if let Some(list) = self.control_mut(widget.id) {
-                list.selected = (list.selected + if key == back { -1 } else { 1 })
-                    .clamp(0, (list.items.len() as i32 - 1).max(0));
+                let to = if list.selected < 0 { 0 } else { list.selected + step };
+                list.selected = to.clamp(0, (list.items.len() as i32 - 1).max(0));
                 let rows = list_rows(widget.id, list.rect);
-                if list.selected < list.top {
-                    list.top = list.selected;
-                }
-                if list.selected >= list.top + rows {
-                    list.top = list.selected - rows + 1;
-                }
+                list.top = list_top(widget.id, list.top, list.selected, list.items.len(), rows);
             }
             self.activate(widget.id, LBN_SELCHANGE);
             self.repaint();
@@ -7735,9 +7792,10 @@ impl App {
         let id = self.hit(x, y);
         if let Some(widget) = self.control(id) {
             if widget.kind == Kind::List {
-                let most = (widget.items.len() as i32 - list_rows(id, widget.rect)).max(0);
-                let was = widget.top;
-                let top = (was - self.wheel_units(raw, 1.0)).clamp(0, most);
+                let (columns, was) = (list_columns(id), widget.top);
+                let lines = (widget.items.len() as i32 + columns - 1) / columns;
+                let most = (lines - list_rows(id, widget.rect) / columns).max(0) * columns;
+                let top = (was - self.wheel_units(raw, 1.0) * columns).clamp(0, most);
                 if top == was {
                     return;
                 }
@@ -8066,8 +8124,6 @@ impl App {
         if id == BTN_TB_RESTORE {
             self.taskbar = TaskbarSettings {
                 enabled: false,
-                clock_seconds: self.taskbar.clock_seconds,
-                middle_click_close: self.taskbar.middle_click_close,
                 ..TaskbarSettings::default()
             };
             self.desktop_changed();
@@ -8312,7 +8368,7 @@ impl App {
             return true;
         }
         if id == BTN_RADIAL_RESET {
-            self.radial.items = radial::default_items();
+            self.radial = RadialSettings { enabled: self.radial.enabled, ..RadialSettings::default() };
             let next_sel = if self.radial.items.is_empty() { -1 } else { 0 };
             if let Some(w) = self.control_mut(RADIAL_ITEMS_LIST) {
                 w.selected = next_sel;
@@ -8330,13 +8386,13 @@ impl App {
         }
         if id == BTN_WGT_LOCK_ALL {
             self.widgets.global_locked = !self.widgets.global_locked;
-            self.widgets_changed();
+            self.apply_locks();
             return true;
         }
         if id == BTN_WGT_CAT_ALL {
             self.wgt_category_filter = -1;
             if let Some(w) = self.control_mut(LST_WGT_CATALOG) {
-                w.selected = 0;
+                w.selected = -1;
                 w.top = 0;
             }
             self.set_controls();
@@ -8346,7 +8402,7 @@ impl App {
         if let Some(idx) = (0..WGT_CATEGORIES.len() as i32).find(|&index| category_button(index) == id) {
             self.wgt_category_filter = if self.wgt_category_filter == idx { -1 } else { idx };
             if let Some(w) = self.control_mut(LST_WGT_CATALOG) {
-                w.selected = 0;
+                w.selected = -1;
                 w.top = 0;
             }
             self.set_controls();
@@ -8400,7 +8456,7 @@ impl App {
         if id == CHK_WGT_LOCK_ONE {
             if let Some(idx) = self.selected_widget_index() {
                 self.widgets.widgets[idx].locked = !self.widgets.widgets[idx].locked;
-                self.widgets_changed();
+                self.apply_locks();
             }
             return true;
         }
@@ -8902,7 +8958,7 @@ impl App {
     fn pick_in_strip(&mut self, id: i32, index: i32) {
         if let Some(list) = self.control_mut(id) {
             list.selected = index;
-            list.top = clamp_list_scroll(list.top, index, list.items.len(), list_rows(id, list.rect));
+            list.top = list_top(id, list.top, index, list.items.len(), list_rows(id, list.rect));
         }
         self.enabled();
     }
@@ -10952,6 +11008,7 @@ impl App {
         if let Some((w, h)) = size {
             self.size_window_to(None, w, h);
         }
+        self.refresh_zoom();
         self.page = page.clamp(0, layout::PAGE_COUNT - 1);
         self.inspector_tab = tab.clamp(INSPECTOR_CLOSED, 3);
         if self.page == PAGE_DESKTOP {
@@ -11046,13 +11103,26 @@ fn runtime_executable() -> Result<PathBuf> {
     ))
 }
 
+/// Takes over which widgets are locked, and tells whether that changed anything.
+fn copy_locks(from: &WidgetsSettings, to: &mut WidgetsSettings) -> bool {
+    let mut changed = to.global_locked != from.global_locked;
+    to.global_locked = from.global_locked;
+    for w in &mut to.widgets {
+        if let Some(new) = from.widgets.iter().find(|new| new.uid == w.uid) {
+            changed |= w.locked != new.locked;
+            w.locked = new.locked;
+        }
+    }
+    changed
+}
+
 const ZOOM_STEP: f32 = 0.08;
 
-/// Smallest, automatic and largest interface zoom for a work area given in unscaled units.
-fn zoom_range(work_w: f32, work_h: f32) -> (f32, f32, f32) {
-    let (w, h) = ((work_w - 44.0).max(1.0), (work_h - 64.0).max(1.0));
+/// Smallest, automatic and largest interface zoom for a window of this size in unscaled units.
+fn zoom_range(w: f32, h: f32) -> (f32, f32, f32) {
     let high = (w / layout::MIN_W).min(h / layout::MIN_H).clamp(1.0, 2.0);
-    let automatic = (w / 1160.0).min(h / 620.0).clamp(1.0, 1.6).min(high);
+    let fitting = (w / 1160.0).min(h / 620.0).clamp(1.0, 1.6).min(high);
+    let automatic = 1.0 + ((fitting - 1.0) / ZOOM_STEP).floor() * ZOOM_STEP;
     (0.9, automatic, high)
 }
 
@@ -11061,22 +11131,21 @@ mod zoom_tests {
     use super::{layout, zoom_range};
 
     #[test]
-    fn common_screens_get_a_larger_interface_that_still_fits() {
+    fn a_larger_window_gets_a_larger_interface_that_still_fits() {
         for (w, h) in [
-            (1920.0, 1032.0),
-            (1536.0, 816.0),
-            (1280.0, 672.0),
-            (2560.0, 1392.0),
-            (1366.0, 720.0),
+            (1920.0, 1001.0),
+            (1420.0, 826.0),
+            (1040.0, 580.0),
+            (2560.0, 1361.0),
+            (1366.0, 689.0),
         ] {
             let (low, automatic, high) = zoom_range(w, h);
             assert!(low < automatic && automatic <= high, "{w}x{h}");
-            if h >= 700.0 {
-                assert!(layout::MIN_W * high <= w && layout::MIN_H * high <= h, "{w}x{h}");
-            }
+            assert!(layout::MIN_W * high <= w + 0.1 && layout::MIN_H * high <= h + 0.1, "{w}x{h}");
         }
-        assert!(zoom_range(1920.0, 1032.0).1 > 1.5);
-        assert!(zoom_range(1536.0, 816.0).1 > 1.2);
+        assert!(zoom_range(1920.0, 1001.0).1 > 1.5);
+        assert!((1.1..1.4).contains(&zoom_range(1420.0, 826.0).1));
+        assert_eq!(zoom_range(1040.0, 580.0).1, 1.0);
     }
 }
 
@@ -11226,7 +11295,7 @@ mod wiring_tests {
             AUDIO_MUTE,
             AUDIO_AUTO_OTHER,
             AUDIO_AUTO_FS,
-            VISUAL_RESET,
+            layout::RESET_BUTTON,
             STARTUP_BUTTON,
             HOTKEYS_TOGGLE,
             PAUSE_APPS_SAVE,
@@ -11390,7 +11459,6 @@ mod wiring_tests {
             CMB_WGT_SNAP,
             layout::SEARCH_ENGINE,
             layout::SEARCH_KEEP,
-            layout::SEARCH_FILES,
             layout::SEARCH_GAP,
             layout::SEARCH_THEME,
             layout::SEARCH_HYPER,

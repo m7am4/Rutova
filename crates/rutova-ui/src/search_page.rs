@@ -2,7 +2,7 @@
 
 use super::{runtime_executable, App};
 use crate::layout::{
-    PAGE_SEARCH, SEARCH_CHANGE, SEARCH_CLEAR, SEARCH_COMPACT, SEARCH_ENGINE, SEARCH_FREE_BASE, SEARCH_FILES, SEARCH_FULL, SEARCH_GAP, SEARCH_KEEP,
+    PAGE_SEARCH, SEARCH_CHANGE, SEARCH_CLEAR, SEARCH_COMPACT, SEARCH_ENGINE, SEARCH_FREE_BASE, SEARCH_FULL, SEARCH_GAP, SEARCH_KEEP,
     SEARCH_LARGE, SEARCH_LIST, SEARCH_NORMAL, SEARCH_ON, SEARCH_PROBLEM, SEARCH_REMOVE, SEARCH_SHORTCUT,
     SEARCH_HYPER, SEARCH_HYPER_KEYS, SEARCH_HYPER_TAP, SEARCH_NO_SCRIPTS, SEARCH_SCRIPTS, SEARCH_ONLINE, SEARCH_SNOOZE, SEARCH_SOUND, SEARCH_WIN, SEARCH_WIN_START,
     SEARCH_THEME,
@@ -10,7 +10,7 @@ use crate::layout::{
 use rutova_core::config::Command;
 use rutova_core::radial::{parse_trigger_binding, TriggerBinding, TriggerKind};
 use rutova_core::search::commands::title;
-use rutova_core::search::book::{ENGINES, FILES, GAPS, HYPERS, KEEP, QUITS, SNOOZES, TAPS, THEMES};
+use rutova_core::search::book::{ENGINES, GAPS, HYPERS, KEEP, QUITS, SNOOZES, TAPS, THEMES};
 use rutova_core::search::clips::{file_name, program_name};
 use rutova_core::search::{good_keys, SearchBook, SearchSettings};
 use rutova_core::Json;
@@ -172,6 +172,21 @@ pub(super) fn send_to_runtime(folder: PathBuf, identity: rutova_win::ipc::Identi
     });
 }
 
+/// Lock, close, switch and the like.
+fn belongs_to_windows(keys: &TriggerBinding) -> bool {
+    let TriggerKind::Key(vk) = keys.kind else {
+        return true;
+    };
+    match (keys.ctrl, keys.alt, keys.shift, keys.win) {
+        (false, false, false, true) => vk == 0x4C,
+        (false, true, _, false) => matches!(vk, 0x09 | 0x73),
+        (true, false, false, false) => matches!(vk, 0x41 | 0x43 | 0x56 | 0x58 | 0x59 | 0x5A),
+        (true, false, true, false) => vk == 0x1B,
+        (true, true, _, _) => vk == 0x2E,
+        _ => false,
+    }
+}
+
 impl App {
     pub(super) fn set_search_controls(&mut self) {
         let settings = self.search.settings.clone();
@@ -213,10 +228,6 @@ impl App {
             widget.items = std::iter::once("Off").chain(KEEP.iter().map(|days| days.1)).map(String::from).collect();
             let kept = KEEP.iter().position(|days| days.0 == settings.keep_days).unwrap_or(2) as i32 + 1;
             widget.selected = if settings.clipboard { kept } else { 0 };
-        }
-        if let Some(widget) = self.control_mut(SEARCH_FILES) {
-            widget.items = FILES.iter().map(|files| files.1.to_string()).collect();
-            widget.selected = FILES.iter().position(|files| files.0 == settings.files).unwrap_or(1) as i32;
         }
         if let Some(widget) = self.control_mut(SEARCH_GAP) {
             widget.items = GAPS.iter().map(|gap| gap.1.to_string()).collect();
@@ -348,6 +359,7 @@ impl App {
 
     pub(super) fn stop_search_recording(&mut self) {
         if std::mem::take(&mut self.search.recording) {
+            rutova_win::key_recorder::stop();
             self.search.prompt.clear();
             let _ = tell("reload");
             self.set_controls();
@@ -355,8 +367,8 @@ impl App {
         }
     }
 
-    pub(super) fn search_record_key(&mut self, vk: u32) {
-        let (ctrl, alt, shift, win) = self.current_modifiers();
+    pub(super) fn search_record_key(&mut self, vk: u32, held: (bool, bool, bool, bool)) {
+        let (ctrl, alt, shift, win) = held;
         if vk == 0x1B {
             self.stop_search_recording();
             return;
@@ -367,7 +379,10 @@ impl App {
             Some(binding) if self.search.book.hotkeys.values().any(|keys| *keys == binding.canonical()) => {
                 "One of your hotkeys uses these keys".into()
             }
-            Some(binding) if !self.is_free(&binding) => "Another program uses these keys".into(),
+            Some(binding) if belongs_to_windows(&binding) => "Windows needs these keys. Try others".into(),
+            Some(binding) if self.radial.enabled && self.radial.hotkey == binding.canonical() => {
+                "Your app wheel uses these keys".into()
+            }
             Some(binding) => {
                 self.use_shortcut(binding);
                 return;
@@ -379,9 +394,40 @@ impl App {
 
     fn use_shortcut(&mut self, binding: TriggerBinding) {
         self.search.recording = false;
+        rutova_win::key_recorder::stop();
         self.search.prompt.clear();
         self.search.free.clear();
         self.search.settings.shortcut = binding.canonical();
+        self.save_search();
+    }
+
+    pub(super) fn reset_search(&mut self, tab: i32) {
+        let new = SearchSettings::default();
+        let old = std::mem::take(&mut self.search.settings);
+        self.search.settings = if tab == 0 {
+            SearchSettings {
+                enabled: old.enabled,
+                shortcut: new.shortcut,
+                win_key: new.win_key,
+                large: new.large,
+                compact: new.compact,
+                engine: new.engine,
+                theme: new.theme,
+                ..old
+            }
+        } else {
+            SearchSettings {
+                enabled: old.enabled,
+                shortcut: old.shortcut,
+                win_key: old.win_key,
+                large: old.large,
+                compact: old.compact,
+                engine: old.engine,
+                theme: old.theme,
+                ..new
+            }
+        };
+        self.search.free.clear();
         self.save_search();
     }
 
@@ -399,13 +445,6 @@ impl App {
             self.search.settings.keep_days = days.0;
         }
         self.save_search();
-    }
-
-    pub(super) fn search_files_picked(&mut self, index: i32) {
-        if let Some(files) = FILES.get(index.max(0) as usize) {
-            self.search.settings.files = files.0.into();
-            self.save_search();
-        }
     }
 
     pub(super) fn search_gap_picked(&mut self, index: i32) {
@@ -446,6 +485,7 @@ impl App {
                 } else {
                     self.search.recording = true;
                     let _ = tell("quiet");
+                    rutova_win::key_recorder::start(self.window, super::RECORDED_KEY);
                     unsafe {
                         let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(self.window));
                     }

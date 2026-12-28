@@ -9,7 +9,7 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::Arc;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, SIZE};
 use windows::Win32::Graphics::Gdi::{
     DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
     BI_RGB, DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
@@ -21,7 +21,7 @@ use windows::Win32::System::Registry::{
 use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    FOLDERID_ComputerFolder, SHGetFileInfoW, SHGetImageList, SHGetKnownFolderIDList,
+    FOLDERID_ComputerFolder, IShellItemImageFactory, SHCreateItemFromParsingName, SHGetFileInfoW, SIIGBF_ICONONLY, SHGetImageList, SHGetKnownFolderIDList,
     ShellExecuteW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_PIDL, SHGFI_SYSICONINDEX,
     SHGFI_USEFILEATTRIBUTES, SHIL_EXTRALARGE,
 };
@@ -592,6 +592,89 @@ pub fn launch_radial_item(item: &RadialItem, owner_hwnd: HWND) -> Result<RadialL
     }
 }
 
+// Pictures that Windows hands over
+
+pub struct Bitmap(pub HBITMAP);
+
+impl Drop for Bitmap {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DeleteObject(self.0.into());
+        }
+    }
+}
+
+/// Makes the picture ready for drawing:
+fn premultiply(pixels: &mut [u8]) {
+    if pixels.chunks_exact(4).all(|px| px[3] == 0) {
+        for px in pixels.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        return;
+    }
+    let straight = pixels.chunks_exact(4).any(|px| px[..3].iter().any(|c| *c > px[3]));
+    if straight {
+        for px in pixels.chunks_exact_mut(4) {
+            let alpha = u16::from(px[3]);
+            for colour in &mut px[..3] {
+                *colour = ((u16::from(*colour) * alpha + 127) / 255) as u8;
+            }
+        }
+    }
+}
+
+pub fn to_still(bitmap: &Bitmap) -> Option<Still> {
+    let mut about = BITMAP::default();
+    let got = unsafe {
+        GetObjectW(bitmap.0.into(), std::mem::size_of::<BITMAP>() as i32, Some(&mut about as *mut BITMAP as *mut c_void))
+    };
+    let (width, height) = (about.bmWidth, about.bmHeight.abs());
+    if got == 0 || !(1..=1024).contains(&width) || !(1..=1024).contains(&height) {
+        return None;
+    }
+    let mut info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut pixels = vec![0u8; (width * height * 4) as usize];
+    let lines = unsafe {
+        let screen = GetDC(None);
+        let lines = GetDIBits(
+            screen,
+            bitmap.0,
+            0,
+            height as u32,
+            Some(pixels.as_mut_ptr() as *mut c_void),
+            &mut info,
+            DIB_RGB_COLORS,
+        );
+        ReleaseDC(None, screen);
+        lines
+    };
+    if lines != height {
+        return None;
+    }
+    premultiply(&mut pixels);
+    Some(Still::new_premultiplied(width as u32, height as u32, pixels))
+}
+
+/// The icon of an app from the Start menu's list, or of a file.
+pub fn item_icon(name: &str, side: u32) -> Option<Still> {
+    let side = side.clamp(16, 256) as i32;
+    let wide = to_wide(name);
+    let maker: IShellItemImageFactory = unsafe { SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None) }.ok()?;
+    let bitmap = Bitmap(unsafe { maker.GetImage(SIZE { cx: side, cy: side }, SIIGBF_ICONONLY) }.ok()?);
+    to_still(&bitmap)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -626,5 +709,18 @@ mod tests {
                 item.id
             );
         }
+    }
+
+    #[test]
+    fn pictures_are_multiplied_once() {
+        let mut straight = [200, 100, 0, 128, 10, 10, 10, 0];
+        premultiply(&mut straight);
+        assert_eq!(straight, [100, 50, 0, 128, 0, 0, 0, 0]);
+        let mut ready = [100, 50, 0, 128];
+        premultiply(&mut ready);
+        assert_eq!(ready, [100, 50, 0, 128]);
+        let mut solid = [9, 8, 7, 0];
+        premultiply(&mut solid);
+        assert_eq!(solid, [9, 8, 7, 255]);
     }
 }

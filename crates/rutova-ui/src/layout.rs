@@ -95,6 +95,7 @@ pub const DESKTOP_APPLY_BUTTON: i32 = 560;
 pub const DESKTOP_UNDO_BUTTON: i32 = 561;
 pub const DESKTOP_WHEEL_TAB_BUTTON: i32 = 562;
 pub const ADJUST_BUTTON: i32 = 563;
+pub const RESET_BUTTON: i32 = 564;
 pub const SETTINGS_TAB_BASE: i32 = 570;
 pub const WIDGETS_TAB_BASE: i32 = 575;
 pub const TASKBAR_CUSTOM: i32 = 424;
@@ -116,7 +117,6 @@ pub const SEARCH_LIST: i32 = 612;
 pub const SEARCH_REMOVE: i32 = 613;
 pub const SEARCH_CLEAR: i32 = 614;
 pub const SEARCH_KEEP: i32 = 615;
-pub const SEARCH_FILES: i32 = 616;
 pub const SEARCH_GAP: i32 = 617;
 pub const SEARCH_TAB_BASE: i32 = 618;
 pub const SEARCH_THEME: i32 = 620;
@@ -133,11 +133,13 @@ pub const SEARCH_ONLINE: i32 = 630;
 pub const INSPECTOR_CLOSED: i32 = -1;
 pub const LIBRARY_TILE_W: f32 = 148.0;
 pub const PLAYLIST_ROW_HEIGHT: f32 = 40.0;
-pub const WGT_CATALOG_ROW_HEIGHT: f32 = 72.0;
+pub const WGT_CATALOG_ROW_HEIGHT: f32 = 108.0;
+pub const WGT_CATALOG_COLUMNS: i32 = 3;
 
 pub const EDGE: f32 = 16.0;
 pub const TOP_H: f32 = 44.0;
 const GAP: f32 = 8.0;
+const RESET_W: f32 = 82.0;
 const TABS_H: f32 = 44.0;
 const FIRST: f32 = TABS_H + 10.0;
 const CONTENT_TOP: f32 = 72.0;
@@ -365,8 +367,9 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32, screens: &
     match page {
         PAGE_WALLPAPER => {
             let title_floor = if adjusting {
-                p.put(ADJUST_BUTTON, Shell, inner.x, foot_y, 116.0, FOOT_H);
-                p.put(101, Shell, inner.x + 124.0, foot_y, inner.w - 124.0, FOOT_H);
+                p.put(ADJUST_BUTTON, Shell, inner.x, foot_y, 104.0, FOOT_H);
+                p.put(RESET_BUTTON, Shell, inner.x + 112.0, foot_y, RESET_W, FOOT_H);
+                p.put(101, Shell, inner.x + 202.0, foot_y, inner.w - 202.0, FOOT_H);
                 adjust(&mut p, rw, inspector_tab, screens);
                 on_stage.bottom() + 6.0
             } else {
@@ -431,8 +434,9 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32, screens: &
             desktop(&mut p, cw, inspector_tab);
         }
         PAGE_WIDGETS => {
-            p.put(DESKTOP_APPLY_BUTTON, Shell, inner.x, foot_y, inner.w - 118.0, FOOT_H);
-            p.put(DESKTOP_UNDO_BUTTON, Shell, inner.right() - 110.0, foot_y, 110.0, FOOT_H);
+            p.put(DESKTOP_APPLY_BUTTON, Shell, inner.x, foot_y, inner.w - 196.0, FOOT_H);
+            p.put(DESKTOP_UNDO_BUTTON, Shell, inner.right() - 188.0, foot_y, 98.0, FOOT_H);
+            p.put(RESET_BUTTON, Shell, inner.right() - RESET_W, foot_y, RESET_W, FOOT_H);
             let strip = Rect::new(on_stage.x, on_stage.bottom() - 150.0, on_stage.w, 150.0);
             p.scene.strip = strip;
             p.scene.desk = Rect::new(on_stage.x, under_bar, strip.w, strip.y - 12.0 - under_bar);
@@ -462,7 +466,7 @@ fn adjust(p: &mut Page, w: f32, tab: i32, screens: &[[i32; 4]]) {
             for index in 0..5 {
                 p.slider((225 + index, 130 + index), pane, 0.0, FIRST + index as f32 * 54.0, w, 46.0);
             }
-            p.row(&[PHOTO_ENHANCE, 135], pane, 0.0, FIRST + 270.0, w, 70.0);
+            p.row(&[PHOTO_ENHANCE], pane, 0.0, FIRST + 270.0, w, 70.0);
             FIRST + 340.0
         }
         INSPECTOR_TAB_SOUND => {
@@ -635,7 +639,7 @@ fn playlists(p: &mut Page, floor: f32) {
     }
     p.scene.center_height = h;
 
-    let half = ((h - GAP) / 2.0).min(170.0);
+    let half = ((h - 2.0 * GAP - 44.0) / 2.0).min(170.0);
     let small = ((right.w - 2.0 * GAP) * 0.26).round();
     p.put(163, Right, 0.0, 0.0, small, half);
     p.put(162, Right, small + GAP, 0.0, right.w - 2.0 * (small + GAP), half);
@@ -644,6 +648,7 @@ fn playlists(p: &mut Page, floor: f32) {
     p.put(161, Right, small + GAP, half + GAP, small, half);
     let x = 2.0 * (small + GAP);
     p.put(158, Right, x, half + GAP, right.w - x, half);
+    p.put(RESET_BUTTON, Right, right.w - RESET_W, 2.0 * (half + GAP), RESET_W, 44.0);
     p.scene.right_height = h;
 }
 
@@ -651,14 +656,15 @@ fn search(p: &mut Page, tools: bool) {
     use Pane::{Center, Right};
     let w = p.scene.center.w;
     let (x, half) = part(w, 2, 1);
-    p.tabs(&[SEARCH_TAB_BASE, SEARCH_TAB_BASE + 1], Center, 0.0, 0.0, w, TABS_H);
+    p.tabs(&[SEARCH_TAB_BASE, SEARCH_TAB_BASE + 1], Center, 0.0, 0.0, w - RESET_W - GAP, TABS_H);
+    p.put(RESET_BUTTON, Center, w - RESET_W, 0.0, RESET_W, TABS_H);
     let step = CHOICE_H + GAP;
     let y = |row: i32| FIRST + row as f32 * step;
     if tools {
         for (row, pair) in [
-            [SEARCH_KEEP, SEARCH_FILES],
-            [SEARCH_HYPER, SEARCH_GAP],
-            [SEARCH_HYPER_KEYS, SEARCH_HYPER_TAP],
+            [SEARCH_KEEP, SEARCH_GAP],
+            [SEARCH_HYPER, SEARCH_HYPER_KEYS],
+            [SEARCH_HYPER_TAP, SEARCH_ONLINE],
         ]
         .iter()
         .enumerate()
@@ -670,7 +676,6 @@ fn search(p: &mut Page, tools: bool) {
             p.put(pair[0], Center, at, y(3), first, CHOICE_H);
             p.put(pair[1], Center, at + first + GAP, y(3), half - first - GAP, CHOICE_H);
         }
-        p.put(SEARCH_ONLINE, Center, 0.0, y(4), w, CHOICE_H);
     } else {
         p.put(SEARCH_ON, Center, 0.0, y(0), half, CHOICE_H);
         let first = (half * 0.60).round();
@@ -685,7 +690,7 @@ fn search(p: &mut Page, tools: bool) {
         let free = [0, 1, 2].map(|index| SEARCH_FREE_BASE + index);
         p.row(&free, Center, x, y(3) + 40.0, half, CHOICE_H - 40.0);
     }
-    p.scene.center_height = y(if tools { 4 } else { 3 }) + CHOICE_H;
+    p.scene.center_height = y(3) + CHOICE_H;
     p.scene.center.h = p.scene.center.h.min(p.scene.center_height);
     p.scene.right.h = p.scene.right.h.min(p.scene.center_height);
 
@@ -705,7 +710,11 @@ fn search(p: &mut Page, tools: bool) {
 fn settings(p: &mut Page, w: f32, tab: i32) {
     let pane = Pane::Center;
     let tabs = [0, 1, 2, 3, 4].map(|index| SETTINGS_TAB_BASE + index);
-    p.tabs(&tabs, pane, 0.0, 0.0, w, TABS_H);
+    let about = tab == SETTINGS_TAB_ABOUT;
+    p.tabs(&tabs, pane, 0.0, 0.0, w - if about { 0.0 } else { RESET_W + GAP }, TABS_H);
+    if !about {
+        p.put(RESET_BUTTON, pane, w - RESET_W, 0.0, RESET_W, TABS_H);
+    }
     let (x, half) = part(w, 2, 1);
     let y = FIRST;
     let end = match tab {
