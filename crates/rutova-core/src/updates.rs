@@ -2,8 +2,6 @@ use crate::build::safe_link;
 use crate::json::Json;
 
 /// In the background, and while the app is in front.
-pub const CHECK_INTERVAL_SECS: u64 = 60 * 60;
-pub const APP_CHECK_SECS: u64 = 5 * 60;
 pub const SETUP_NAME: &str = "Rutova-Setup.exe";
 
 /// The installer that belongs to a release.
@@ -341,11 +339,6 @@ pub fn parse_release_manifest(body: &str) -> Option<UpdateInfo> {
     })
 }
 
-/// `every`: seconds between two checks. A clock that was set back never blocks them.
-pub fn should_check(state: &UpdateState, now_unix: u64, every: u64) -> bool {
-    now_unix < state.last_checked_unix || now_unix - state.last_checked_unix >= every
-}
-
 impl UpdateState {
     pub fn to_json(&self) -> Json {
         let mut root = Json::object();
@@ -541,9 +534,6 @@ mod tests {
         let dumped = state.to_json().dump();
         let parsed = UpdateState::from_json(&Json::parse(&dumped).unwrap());
         assert_eq!(parsed, state);
-        assert!(!should_check(&parsed, 1_796_750_100, CHECK_INTERVAL_SECS));
-        assert!(should_check(&parsed, 1_796_750_100 + CHECK_INTERVAL_SECS, CHECK_INTERVAL_SECS));
-        assert!(should_check(&parsed, 1_796_750_100, 0));
     }
 
     #[test]

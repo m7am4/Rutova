@@ -85,7 +85,7 @@ fn face(id: i32) -> Option<Face> {
         498 => ('\u{E76B}', "Leave room", "On the left"),
         430 => ('\u{F16A}', "App wheel", ""),
         435 => ('\u{E7C9}', "Flick", "Opens apps"),
-        436 => ('\u{E8A0}', "Edge button", ""),
+        436 => ('\u{E8A0}', "Button", "Drag to move"),
         452 => ('\u{E7C4}', "Hide", "If covered"),
         453 => ('\u{E7FC}', "Hide", "In games"),
         500 => ('\u{ECA5}', "Show widgets", ""),

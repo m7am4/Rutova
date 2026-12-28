@@ -113,6 +113,7 @@ const UPDATE_STEP: u32 = WM_APP + 47;
 const SHOW_UPDATE: u32 = WM_APP + 48;
 const RECORDED_KEY: u32 = WM_APP + 49;
 const SEEN_MESSAGE: u32 = WM_APP + 50;
+const OPENED: u32 = WM_APP + 52;
 const LOOK_AGAIN: Duration = Duration::from_secs(20);
 const WHEEL_STEP: f32 = 84.0;
 const TIMER_DESKTOP_DEBOUNCE: usize = 5;
@@ -1867,7 +1868,7 @@ impl App {
             (CHK_RADIAL_ENABLED, "Enable Radial App Launcher"),
             (BTN_RADIAL_OPEN, "Open Radial App Launcher now"),
             (CHK_RADIAL_FLICK, "Launch when cursor flicks past outer edge"),
-            (CHK_RADIAL_FLOATING_BTN, "Show minimal floating desktop launcher tab"),
+            (CHK_RADIAL_FLOATING_BTN, "Show a button for the wheel on the desktop. Drag it to move it"),
             (CHK_RADIAL_HIDE_OVERLAP, "Hide floating launcher tab whenever an app window overlaps it"),
             (CHK_RADIAL_HIDE_FULLSCREEN, "Hide floating tab and wheel when a fullscreen app or game is active"),
             (CMB_RADIAL_ANIM, "Launcher spring animation speed"),
@@ -5993,6 +5994,9 @@ pub fn run(args: &[String]) -> Result<i32> {
                             };
                             let _ = ShowWindow(existing, cmd);
                             let _ = SetForegroundWindow(existing);
+                            if cmd == SW_SHOW {
+                                let _ = PostMessageW(Some(existing), OPENED, WPARAM(0), LPARAM(0));
+                            }
                             if args.iter().any(|value| value == "--update") {
                                 let _ = PostMessageW(Some(existing), SHOW_UPDATE, WPARAM(0), LPARAM(0));
                             }
@@ -6157,6 +6161,9 @@ impl App {
                 if w.0 as u32 == SIZE_MINIMIZED {
                     self.on_minimized();
                 } else {
+                    if self.minimized && self.initialized {
+                        self.spawn_update_check(false);
+                    }
                     self.minimized = false;
                     self.refresh_zoom();
                     self.place();
@@ -6382,9 +6389,6 @@ impl App {
                         self.reload_search();
                     }
                     self.look_at_desk();
-                    if self.available_update.is_none() {
-                        self.spawn_update_check(false);
-                    }
                     self.job("status", false);
                 }
                 LRESULT(0)
@@ -6422,6 +6426,12 @@ impl App {
                     }
                 } else if w.0 == TIMER_DESKTOP_DEBOUNCE {
                     self.flush_desktop_debounce();
+                }
+                LRESULT(0)
+            }
+            OPENED => {
+                if self.initialized {
+                    self.spawn_update_check(false);
                 }
                 LRESULT(0)
             }
@@ -8490,6 +8500,7 @@ impl App {
         }
         if id == BTN_RADIAL_RESET {
             self.radial = RadialSettings { enabled: self.radial.enabled, ..RadialSettings::default() };
+            let _ = fileio::remove_file(&self.directory.join(rutova_win::radial::SPOT_FILE));
             let next_sel = if self.radial.items.is_empty() { -1 } else { 0 };
             if let Some(w) = self.control_mut(RADIAL_ITEMS_LIST) {
                 w.selected = next_sel;
@@ -11113,7 +11124,7 @@ impl App {
         self.set_controls();
         self.enabled();
         if std::env::var_os("RUTOVA_UPDATE_URL").is_some() {
-            self.available_update = updates::check_for_update(0);
+            self.available_update = updates::check_from_app();
             if self.available_update.is_some()
                 && std::env::var_os("RUTOVA_CAPTURE_UPDATE_MODAL").is_some()
             {

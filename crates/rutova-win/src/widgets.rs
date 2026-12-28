@@ -405,7 +405,8 @@ impl DesktopWidgetsController {
             .unwrap_or("1.1.1.1");
         self.ping_worker.configure(need_ping, ping_host);
 
-        let need_spectrum = ["vis_bubble", "monstercat_eq", "tile_sound", "music_card"].iter().any(|kind| active_kinds.contains(kind));
+        let need_spectrum = ["vis_bubble", "monstercat_eq", "tile_sound"].iter().any(|kind| active_kinds.contains(kind))
+            || (active_kinds.contains("music_card") && self.media_worker.info().playing);
         self.spectrum_worker.set_enabled(need_spectrum);
 
         let need_media = ["media_pill", "vis_bubble", "greeting_clock", "music_card"].iter().any(|kind| active_kinds.contains(kind));
@@ -671,7 +672,7 @@ impl DesktopWidgetsController {
                 media: &media_info,
                 cover: cover.as_ref(),
                 spectrum: &spectrum_bands,
-                spectrum_active: spec_active,
+                spectrum_active: spec_active && hears(&eff_inst.kind, media_info.playing),
                 focus_elapsed_sec,
                 focus_running: win.focus_running,
                 cal_year: win.cal_year,
@@ -848,7 +849,7 @@ impl DesktopWidgetsController {
                     push_ms(1000);
                 }
                 "music_card" => {
-                    if self.spectrum_worker.is_active() {
+                    if self.spectrum_worker.is_active() && self.media_worker.info().playing {
                         push_ms(50);
                     } else {
                         push_ms(1000);
@@ -1653,6 +1654,11 @@ pub fn new_widget(entry: &rutova_core::widgets::WidgetCatalogEntry, uid: String,
     let mut widget = WidgetInstance::from_catalog(entry, uid, x, y);
     follow_windows_clock(&mut widget);
     widget
+}
+
+/// The music card moves to its own song, and not to a call or another app while the song is paused.
+fn hears(kind: &str, playing: bool) -> bool {
+    kind != "music_card" || playing
 }
 
 pub fn follow_windows_clock(widget: &mut WidgetInstance) {
@@ -2670,6 +2676,12 @@ unsafe extern "system" fn widget_wndproc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_music_card_ignores_a_call_while_its_song_is_paused() {
+        assert!(!hears("music_card", false) && hears("music_card", true));
+        assert!(hears("tile_sound", false));
+    }
 
     #[test]
     fn renders_all_widgets_offscreen_without_panics() {

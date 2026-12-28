@@ -135,15 +135,6 @@ impl RuntimeTray {
         );
     }
 
-    pub fn notify_update(&mut self, version_short: &str, notes: &str, details: &[String]) {
-        if !self.registered || self.icon.hWnd.0.is_null() {
-            return;
-        }
-        let title = format!("Rutova {version_short} is available");
-        let body = format_update_balloon(notes, details);
-        self.notify_notice(&title, &body);
-    }
-
     pub fn notify_notice(&mut self, title: &str, body: &str) {
         if !self.registered || self.icon.hWnd.0.is_null() {
             return;
@@ -319,103 +310,9 @@ pub fn is_balloon_click_event(lparam: LPARAM) -> bool {
     event == 1029
 }
 
-pub(crate) fn format_update_balloon(notes: &str, details: &[String]) -> String {
-    const MAX_LEN: usize = 248;
-    const FOOTER: &str = "\nClick to see changes & update.";
-    let lead = notes.trim();
-    if lead.is_empty() && details.is_empty() {
-        return "Click to see what's new & update.".to_string();
-    }
-    let mut body = String::new();
-    if !lead.is_empty() {
-        body.push_str(lead);
-    }
-    for item in details.iter().take(2) {
-        let item = item.trim();
-        if item.is_empty() || item.eq_ignore_ascii_case(lead) {
-            continue;
-        }
-        let line = if body.is_empty() {
-            format!("• {item}")
-        } else {
-            format!("\n• {item}")
-        };
-        if body.encode_utf16().count() + line.encode_utf16().count() + FOOTER.len() <= MAX_LEN {
-            body.push_str(&line);
-        }
-    }
-    if body.encode_utf16().count() + FOOTER.len() <= MAX_LEN {
-        body.push_str(FOOTER);
-        return body;
-    }
-    let max_lead = MAX_LEN.saturating_sub(FOOTER.len() + 3);
-    let mut clipped: String = lead.chars().take(max_lead).collect();
-    if let Some(sp) = clipped.rfind(' ') {
-        if sp >= max_lead / 2 {
-            clipped.truncate(sp);
-        }
-    }
-    format!(
-        "{}...{FOOTER}",
-        clipped.trim_end_matches([' ', '.', ',', ';', ':'])
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn format_update_balloon_stays_bounded_and_includes_highlights() {
-        let msg = format_update_balloon(
-            "Major performance & visual upgrade!",
-            &[
-                "Adaptive Engine reduces CPU on older devices".into(),
-                "Smooth GPU Crossfade & 31 Widgets".into(),
-            ],
-        );
-        assert!(msg.encode_utf16().count() <= 255);
-        assert!(msg.contains("Adaptive Engine"));
-        assert!(msg.contains("Click to see changes & update."));
-    }
-
-    #[test]
-    fn format_update_balloon_v302_fits_budget_and_mentions_both_fixes() {
-        let msg = format_update_balloon(
-            "Bug-Fix Update: Live Video Playback & Windows 10 Taskbar Fixes",
-            &[
-                "Fixed live video & image startup when static wallpaper fails (#16).".into(),
-                "Fixed black Windows 10 taskbar; all glass styles now work (#19).".into(),
-                "Stored posters locally in AppData to avoid OneDrive & Spotlight blocks.".into(),
-            ],
-        );
-        assert!(
-            msg.encode_utf16().count() <= 248,
-            "balloon too long: {} units\n{msg}",
-            msg.encode_utf16().count()
-        );
-        assert!(msg.contains("#16"));
-        assert!(msg.contains("#19"));
-        assert!(msg.contains("Click to see changes & update."));
-    }
-
-    #[test]
-    fn format_update_balloon_v303_fits_budget_and_mentions_update_link_fix() {
-        let msg = format_update_balloon(
-            "Bug-Fix Update: Update Link Fix, Live Video & Windows 10 Taskbar",
-            &[
-                "Fixed Update button opening raw GitHub API JSON instead of release page.".into(),
-                "Auto-heals cached update links so tray and Studio open GitHub Releases.".into(),
-            ],
-        );
-        assert!(
-            msg.encode_utf16().count() <= 248,
-            "balloon too long: {} units\n{msg}",
-            msg.encode_utf16().count()
-        );
-        assert!(msg.contains("raw GitHub API JSON"));
-        assert!(msg.contains("Click to see changes & update."));
-    }
 
     #[test]
     fn version4_tray_events_do_not_double_fire() {

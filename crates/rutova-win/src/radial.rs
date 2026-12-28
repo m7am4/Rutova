@@ -12,7 +12,8 @@ use rutova_core::{Error, Json, Result};
 use std::collections::{HashMap, VecDeque};
 use std::f32::consts::FRAC_PI_2;
 use std::ffi::c_void;
-use std::path::Path;
+use std::cell::Cell;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
@@ -44,7 +45,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, SendInput, TrackMouseEvent, INPUT, INPUT_MOUSE, TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY, VK_DOWN,
+    GetAsyncKeyState, ReleaseCapture, SendInput, SetCapture, TrackMouseEvent, INPUT, INPUT_MOUSE, TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY, VK_DOWN,
     VK_ESCAPE, VK_LBUTTON, VK_LEFT, VK_RBUTTON, VK_RETURN, VK_RIGHT,
     VK_UP,
 };
@@ -52,10 +53,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, GetClassNameW, GetCursorPos,
     GetForegroundWindow, GetLayeredWindowAttributes, GetTopWindow, GetWindow, GetWindowLongPtrW,
     GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, LoadCursorW,
-    RegisterClassExW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, UpdateLayeredWindow,
-    CS_DBLCLKS, GWLP_USERDATA, GWL_EXSTYLE, GW_HWNDNEXT, IDC_ARROW, LAYERED_WINDOW_ATTRIBUTES_FLAGS,
-    LWA_ALPHA, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, ULW_ALPHA, WA_INACTIVE, WM_ACTIVATE,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY, WM_RBUTTONDOWN,
+    RegisterClassExW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, UpdateLayeredWindow,
+    CS_DBLCLKS, GWLP_USERDATA, GWL_EXSTYLE, GW_HWNDNEXT, IDC_ARROW, IDC_SIZEALL, LAYERED_WINDOW_ATTRIBUTES_FLAGS,
+    LWA_ALPHA, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, ULW_ALPHA, WA_INACTIVE, WM_ACTIVATE,
+    WM_CAPTURECHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY, WM_RBUTTONDOWN,
     WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -78,6 +79,7 @@ enum WheelInput {
 enum TriggerInput {
     Hover(bool),
     Click,
+    Moved(i32, i32),
 }
 
 struct LayeredDib {
@@ -509,6 +511,59 @@ fn dpi_for_hwnd(hwnd: HWND) -> u32 {
     96
 }
 
+/// Where the edge button was dragged to. Without the file it stays at its edge.
+pub const SPOT_FILE: &str = "wheel-button.json";
+
+fn read_spot(path: &Path) -> Option<POINT> {
+    let place = crate::fileio::read_json(path, 4096).ok()?;
+    let number = |key: &str| place.get(key).and_then(Json::as_f64).filter(|v| v.abs() < 100_000.0);
+    Some(POINT { x: number("x")? as i32, y: number("y")? as i32 })
+}
+
+fn keep_inside(x: i32, y: i32, size: i32, area: RECT) -> (i32, i32) {
+    let within = |at: i32, low: i32, high: i32| at.min(high - size).max(low);
+    (within(x, area.left, area.right), within(y, area.top, area.bottom))
+}
+
+/// A press on the edge button, which becomes a drag once the mouse has gone a little way.
+#[derive(Clone, Copy)]
+struct Grab {
+    from: POINT,
+    corner: POINT,
+    moving: bool,
+}
+
+thread_local! {
+    static GRAB: Cell<Option<Grab>> = const { Cell::new(None) };
+}
+
+const DRAG_STARTS: i32 = 6;
+
+/// Moves the button with the mouse, and tells where it is.
+fn drag_button(hwnd: HWND, mut grab: Grab) -> Option<(i32, i32)> {
+    let mut now = POINT::default();
+    let mut rect = RECT::default();
+    unsafe {
+        GetCursorPos(&mut now).ok()?;
+        GetWindowRect(hwnd, &mut rect).ok()?;
+    }
+    let (dx, dy) = (now.x - grab.from.x, now.y - grab.from.y);
+    if !grab.moving && dx.abs().max(dy.abs()) < DRAG_STARTS {
+        return None;
+    }
+    grab.moving = true;
+    GRAB.set(Some(grab));
+    let (x, y) =
+        keep_inside(grab.corner.x + dx, grab.corner.y + dy, rect.right - rect.left, work_area_at_point(now));
+    unsafe {
+        if let Ok(cursor) = LoadCursorW(None, IDC_SIZEALL) {
+            SetCursor(Some(cursor));
+        }
+        let _ = SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    Some((x, y))
+}
+
 fn work_area_at_point(pt: POINT) -> RECT {
     let mon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
     let mut mi = MONITORINFO {
@@ -927,6 +982,9 @@ pub struct RadialOverlay {
     trigger_suppressed_fullscreen: bool,
     trigger_suppressed_overlap: bool,
     trigger_rect: RECT,
+    /// Where the button was dragged to, and the file that remembers it:
+    trigger_spot: Option<POINT>,
+    spot_file: PathBuf,
     trigger_scale: f32,
     trigger_dib: Option<LayeredDib>,
     wheel_dib: Option<LayeredDib>,
@@ -959,6 +1017,8 @@ impl RadialOverlay {
             trigger_suppressed_fullscreen: false,
             trigger_suppressed_overlap: false,
             trigger_rect: RECT::default(),
+            trigger_spot: None,
+            spot_file: PathBuf::new(),
             trigger_scale: 1.0,
             trigger_dib: None,
             wheel_dib: None,
@@ -972,15 +1032,18 @@ impl RadialOverlay {
         }
     }
 
-    pub fn init(&mut self, owner_hwnd: HWND, settings: &RadialSettings) -> Result<()> {
+    pub fn init(&mut self, owner_hwnd: HWND, settings: &RadialSettings, directory: &Path) -> Result<()> {
         self.owner_hwnd = owner_hwnd;
+        self.spot_file = directory.join(SPOT_FILE);
         self.apply_settings(settings);
         Ok(())
     }
 
     pub fn apply_settings(&mut self, settings: &RadialSettings) {
         let items_changed = self.settings.items != settings.items;
-        let edge_changed = self.settings.floating_edge != settings.floating_edge
+        let spot = read_spot(&self.spot_file);
+        let edge_changed = std::mem::replace(&mut self.trigger_spot, spot) != spot
+            || self.settings.floating_edge != settings.floating_edge
             || self.settings.floating_button != settings.floating_button
             || self.settings.enabled != settings.enabled;
         self.settings = settings.clone();
@@ -1421,6 +1484,7 @@ impl RadialOverlay {
     /// Processes queued mouse/keyboard/trigger inputs and advances animation when due.
     pub fn service(&mut self) -> bool {
         let mut trigger_clicked = false;
+        let mut trigger_moved = None;
         let mut hover_changed = false;
         let trig_events: Vec<TriggerInput> = self
             .trigger_queue
@@ -1436,7 +1500,15 @@ impl RadialOverlay {
                     }
                 }
                 TriggerInput::Click => trigger_clicked = true,
+                TriggerInput::Moved(x, y) => trigger_moved = Some(POINT { x, y }),
             }
+        }
+        if let Some(spot) = trigger_moved {
+            self.trigger_spot = Some(spot);
+            let mut place = Json::object();
+            place.set("x", f64::from(spot.x)).set("y", f64::from(spot.y));
+            let _ = crate::fileio::write_json(&self.spot_file, &place);
+            self.show_or_update_trigger();
         }
         if hover_changed
             && self.settings.floating_button
@@ -1843,11 +1915,13 @@ impl RadialOverlay {
             };
             self.trigger_hwnd = hwnd;
         }
-        let dpi = dpi_for_hwnd(self.trigger_hwnd);
+        let near = self.trigger_spot.unwrap_or(POINT { x: 200, y: 200 });
+        let monitor = unsafe { MonitorFromPoint(near, MONITOR_DEFAULTTONEAREST) };
+        let dpi = crate::dpi::dpi_for_monitor(monitor).unwrap_or_else(|| dpi_for_hwnd(self.trigger_hwnd));
         let scale = dpi as f32 / 96.0;
         let dip_sz = 36.0f32;
         let px_sz = (dip_sz * scale).round() as i32;
-        let work = work_area_at_point(POINT { x: 200, y: 200 });
+        let work = work_area_at_point(near);
         let pad = (14.0 * scale).round() as i32;
         let (x, y) = match self.settings.floating_edge.as_str() {
             "left" => (work.left + pad, (work.top + work.bottom - px_sz) / 2),
@@ -1855,6 +1929,7 @@ impl RadialOverlay {
             "top-right" => (work.right - px_sz - pad, work.top + pad),
             _ => (work.right - px_sz - pad, (work.top + work.bottom - px_sz) / 2),
         };
+        let (x, y) = self.trigger_spot.map_or((x, y), |spot| keep_inside(spot.x, spot.y, px_sz, work));
         self.trigger_scale = scale;
         self.trigger_rect = RECT {
             left: x,
@@ -2079,6 +2154,12 @@ unsafe extern "system" fn trigger_proc(
     if !ptr.is_null() {
         let q = &*ptr;
         match msg {
+            WM_MOUSEMOVE if GRAB.get().is_some() => {
+                if let Some(grab) = GRAB.get() {
+                    drag_button(hwnd, grab);
+                }
+                return LRESULT(0);
+            }
             WM_MOUSEMOVE => {
                 let mut tme = TRACKMOUSEEVENT {
                     cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -2099,9 +2180,28 @@ unsafe extern "system" fn trigger_proc(
                 return LRESULT(0);
             }
             WM_LBUTTONDOWN => {
-                if let Ok(mut guard) = q.lock() {
-                    guard.push_back(TriggerInput::Click);
+                let (mut from, mut rect) = (POINT::default(), RECT::default());
+                if GetCursorPos(&mut from).is_ok() && GetWindowRect(hwnd, &mut rect).is_ok() {
+                    let corner = POINT { x: rect.left, y: rect.top };
+                    GRAB.set(Some(Grab { from, corner, moving: false }));
+                    SetCapture(hwnd);
                 }
+                return LRESULT(0);
+            }
+            WM_LBUTTONUP | WM_CAPTURECHANGED => {
+                let Some(grab) = GRAB.take() else {
+                    return LRESULT(0);
+                };
+                let mut rect = RECT::default();
+                let input = if !grab.moving {
+                    (msg == WM_LBUTTONUP).then_some(TriggerInput::Click)
+                } else {
+                    GetWindowRect(hwnd, &mut rect).ok().map(|()| TriggerInput::Moved(rect.left, rect.top))
+                };
+                if let (Some(input), Ok(mut guard)) = (input, q.lock()) {
+                    guard.push_back(input);
+                }
+                let _ = ReleaseCapture();
                 return LRESULT(0);
             }
             _ => {}
@@ -2136,6 +2236,22 @@ mod tests {
             render_radial_preview_png(&s, None, 0.0, &dir.join("radial-neutral.png")).unwrap();
             render_radial_preview_png(&s, Some(1), 0.72, &dir.join("radial-hovered.png")).unwrap();
         }
+    }
+
+    #[test]
+    fn a_dragged_button_is_remembered_and_stays_on_the_screen() {
+        let area = RECT { left: -1920, top: 0, right: 0, bottom: 1040 };
+        assert_eq!(keep_inside(-500, 300, 36, area), (-500, 300));
+        assert_eq!(keep_inside(900, -80, 36, area), (-36, 0));
+        assert_eq!(keep_inside(-4000, 5000, 36, area), (-1920, 1004));
+        let file = std::env::temp_dir().join("rutova-wheel-button-test.json");
+        let _ = std::fs::remove_file(&file);
+        assert!(read_spot(&file).is_none());
+        std::fs::write(&file, r#"{"x": -12, "y": 340}"#).unwrap();
+        assert_eq!(read_spot(&file), Some(POINT { x: -12, y: 340 }));
+        std::fs::write(&file, r#"{"x": "no"}"#).unwrap();
+        assert!(read_spot(&file).is_none());
+        let _ = std::fs::remove_file(&file);
     }
 
     #[test]

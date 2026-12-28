@@ -5,8 +5,8 @@ use crate::paths;
 use crate::strings::to_wide;
 use rutova_core::build;
 use rutova_core::updates::{
-    is_newer, is_own_release_file, parse_release_manifest, should_check, UpdateInfo, UpdateState,
-    APP_CHECK_SECS, CHECK_INTERVAL_SECS, MAX_SETUP_BYTES,
+    is_newer, is_own_release_file, parse_release_manifest, UpdateInfo, UpdateState,
+    MAX_SETUP_BYTES,
 };
 use rutova_core::{Error, Result};
 use std::ffi::c_void;
@@ -276,36 +276,14 @@ pub fn save_state(state: &UpdateState) {
     }
 }
 
-pub fn check_in_background() -> Option<UpdateInfo> {
-    check_for_update(CHECK_INTERVAL_SECS)
+/// The newer version that the last check found.
+pub fn known_update() -> Option<UpdateInfo> {
+    load_state().available.filter(|info| is_newer(build::VERSION, &info.version))
 }
 
+/// Asks when the app is opened. Without a connection the last answer stays.
 pub fn check_from_app() -> Option<UpdateInfo> {
-    check_for_update(APP_CHECK_SECS)
-}
-
-pub fn check_for_update(every: u64) -> Option<UpdateInfo> {
-    let (endpoint, is_override) = resolve_endpoint();
-    let now = current_unix_secs();
-    let mut state = load_state();
-    if !should_check(&state, now, if is_override { 0 } else { every }) {
-        return state
-            .available
-            .clone()
-            .filter(|info| is_newer(build::VERSION, &info.version));
-    }
-
-    match ask(&endpoint, is_override) {
-        Ok(found) => {
-            state.last_checked_unix = now;
-            state.available = found;
-            save_state(&state);
-            state.available
-        }
-        Err(_) => state
-            .available
-            .filter(|info| is_newer(build::VERSION, &info.version)),
-    }
+    check_now().unwrap_or_else(|_| known_update())
 }
 
 /// Asks once for the newest version.

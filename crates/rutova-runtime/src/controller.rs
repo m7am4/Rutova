@@ -36,7 +36,6 @@ use rutova_core::taskbar::TaskbarSettings;
 use rutova_core::taskbar_hud::TaskbarHudSettings;
 use rutova_core::widgets::WidgetsSettings;
 use rutova_core::trace::RENEWAL_LEAD_US;
-use rutova_core::updates::UpdateInfo;
 use rutova_core::{now_us, Error, Json, Result};
 use rutova_media::{
     Binding, MediaSwapRequest, VideoSession, WallpaperPreloader, VIDEO_FAILED_MESSAGE,
@@ -111,6 +110,7 @@ const STARTUP_HOUSEKEEPING_MESSAGE: u32 = WM_APP + 11;
 const INBOX_WAKE_MESSAGE: u32 = WM_APP + 12;
 const UI_REFRESH_MESSAGE: u32 = WM_APP + 43;
 const UI_SHOW_UPDATE: u32 = WM_APP + 48;
+const UI_OPENED: u32 = WM_APP + 52;
 const WIDGETS_EVENT_MESSAGE: u32 = WM_APP + 46;
 
 #[derive(Clone, Debug)]
@@ -140,7 +140,6 @@ enum QueuedMsg {
     DisplayChange,
     DeviceChange { event_type: u32 },
     WidgetsEvent,
-    UpdateCheckDone { info: Option<UpdateInfo> },
     Shutdown,
 }
 
@@ -277,9 +276,6 @@ pub struct Controller {
     last_auto_switch_applied_slot: String,
     last_auto_switch_check: Option<Instant>,
     in_auto_switch: bool,
-    available_update: Option<UpdateInfo>,
-    last_update_spawn: Option<Instant>,
-    update_check_in_flight: bool,
     taskbar_settings: TaskbarSettings,
     taskbar: TaskbarController,
     taskbar_hud_settings: TaskbarHudSettings,
@@ -441,9 +437,6 @@ impl Controller {
             last_auto_switch_applied_slot: String::new(),
             last_auto_switch_check: None,
             in_auto_switch: false,
-            available_update: rutova_win::updates::load_state().available,
-            last_update_spawn: None,
-            update_check_in_flight: false,
             taskbar_settings: TaskbarSettings::default(),
             taskbar: TaskbarController::new(),
             taskbar_hud_settings: TaskbarHudSettings::default(),
@@ -647,7 +640,7 @@ impl Controller {
             }
         }
         self.search_settings = search_host::saved_settings(&self.directory);
-        let _ = self.radial.init(self.window, &self.radial_settings);
+        let _ = self.radial.init(self.window, &self.radial_settings, &self.directory);
         self.sync_radial_visibility();
         if self.taskbar_settings.enabled {
             self.taskbar.apply(&self.taskbar_settings);
@@ -1410,6 +1403,9 @@ impl Controller {
                     };
                     let _ = ShowWindow(existing, cmd);
                     let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(existing);
+                    if cmd == windows::Win32::UI::WindowsAndMessaging::SW_SHOW {
+                        let _ = PostMessageW(Some(existing), UI_OPENED, WPARAM(0), LPARAM(0));
+                    }
                     if update {
                         let _ = PostMessageW(Some(existing), UI_SHOW_UPDATE, WPARAM(0), LPARAM(0));
                     }
@@ -4951,7 +4947,6 @@ impl Controller {
             self.service_hibernation();
             self.service_rotations();
             self.service_auto_switch(AutoSwitchTrigger::Periodic);
-            self.service_update_check();
             self.service_adaptive_governor();
             if self.search.service(Instant::now()) {
                 self.persist_status_throttled();
@@ -5484,8 +5479,7 @@ impl Controller {
                         .as_ref()
                         .map(|m| m.audio_muted_effective())
                         .unwrap_or(self.config.settings.audio.muted);
-                    let update_ver = self
-                        .available_update
+                    let update_ver = rutova_win::updates::known_update()
                         .as_ref()
                         .map(|u| rutova_core::updates::short_version(&u.version));
                     let action = self.tray.menu_with_options(
@@ -5703,20 +5697,6 @@ impl Controller {
                     self.widgets_dirty = true;
                 }
             }
-            QueuedMsg::UpdateCheckDone { info } => {
-                self.update_check_in_flight = false;
-                self.available_update = info.clone();
-                if let Some(ref update) = info {
-                    let mut st = rutova_win::updates::load_state();
-                    if st.last_notified_version != update.version && self.tray.registered() {
-                        let short = rutova_core::updates::short_version(&update.version);
-                        self.tray
-                            .notify_update(&short, &update.notes, &update.details);
-                        st.last_notified_version = update.version.clone();
-                        rutova_win::updates::save_state(&st);
-                    }
-                }
-            }
             QueuedMsg::Shutdown => {
                 self.policy.set(STOPPING, true);
                 self.publish_policy(false);
@@ -5803,48 +5783,6 @@ impl Controller {
             }
             _ => {}
         }
-    }
-
-    fn service_update_check(&mut self) {
-        if self.shutdown || self.update_check_in_flight {
-            return;
-        }
-        let now = Instant::now();
-        let has_override = std::env::var_os("RUTOVA_UPDATE_URL").is_some();
-        let due = match self.last_update_spawn {
-            None => has_override || now.duration_since(self.started) >= Duration::from_secs(6),
-            Some(prev) => {
-                now.duration_since(prev)
-                    >= Duration::from_secs(rutova_core::updates::CHECK_INTERVAL_SECS)
-            }
-        };
-        if !due {
-            return;
-        }
-        self.update_check_in_flight = true;
-        self.last_update_spawn = Some(now);
-        std::thread::spawn(|| {
-            let info = rutova_win::updates::check_in_background();
-            if SHUTDOWN_SIGNALED.load(Ordering::Acquire) {
-                return;
-            }
-            let wake = {
-                let mut q = inbox().lock().unwrap();
-                if q.hwnd == 0 {
-                    return;
-                }
-                q.msgs.push_back(QueuedMsg::UpdateCheckDone { info });
-                q.hwnd
-            };
-            unsafe {
-                let _ = PostMessageW(
-                    Some(HWND(wake as *mut _)),
-                    INBOX_WAKE_MESSAGE,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
-            }
-        });
     }
 }
 

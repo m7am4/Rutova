@@ -4,7 +4,7 @@ No accounts, telemetry or automatic uploads. Playback, settings, library metadat
 
 Policies inspect window identities, geometry, visibility and foreground state; they do not capture screen recordings or typed text, except for the search bar's features below. Cached stills contain selected video content. Diagnostics may include paths, monitor identifiers and process/window/hardware metadata; review/redact them before sharing.
 
-**Updates.** Rutova asks github.com about once an hour, and when you open the app, whether there is a newer version. It sends nothing about you or your settings. The new installer is downloaded only when you press **Update now**, and it starts only if it is exactly the file that the release lists.
+**Updates.** Rutova asks github.com whether there is a newer version when you open the app. It sends nothing about you or your settings. The new installer is downloaded only when you press **Update now**, and it starts only if it is exactly the file that the release lists.
 
 **Move with music.** While this switch is on and the wallpaper can be seen, Rutova listens to the sound your PC plays, only to measure how strong the beat is. It does not use the microphone, and it neither keeps nor sends any sound.
 
