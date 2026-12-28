@@ -311,12 +311,17 @@ fn set<T>(window: HWND, attribute: windows::Win32::Graphics::Dwm::DWMWINDOWATTRI
     }
 }
 
+/// A game that has the display for itself would be minimized by any window over it.
+pub(crate) fn game_owns_the_screen() -> bool {
+    rutova_win::desktop::exclusive_d3d_fullscreen_active()
+}
+
 /// Whether the app in front fills a whole screen, on any screen.
 pub(crate) fn full_screen_in_front(front: HWND) -> bool {
     if front.is_invalid() {
         return false;
     }
-    if rutova_win::desktop::exclusive_d3d_fullscreen_active() {
+    if game_owns_the_screen() {
         return true;
     }
     if crate::tiles::is_full(front) {
@@ -552,7 +557,7 @@ impl Panel {
         if id == OPEN_KEY || id == WIN_KEY {
             if self.shown && !self.leaving {
                 self.hide(false, true);
-            } else if !full_screen_in_front(front) {
+            } else if !game_owns_the_screen() {
                 self.show();
             }
             return;

@@ -56,7 +56,7 @@ fn start_shows_apps() -> bool {
 
 fn what_a_tap_does() -> Tap {
     let front = unsafe { GetForegroundWindow() };
-    if crate::window::full_screen_in_front(front) {
+    if crate::window::game_owns_the_screen() {
         return Tap::Windows;
     }
     tap(&crate::run::program_behind(front).unwrap_or_default(), start_shows_apps)
@@ -114,7 +114,7 @@ unsafe extern "system" fn on_change(_: HWINEVENTHOOK, event: u32, _: HWND, _: i3
 }
 
 fn on_timer() {
-    let game = crate::window::full_screen_in_front(unsafe { GetForegroundWindow() });
+    let game = crate::window::game_owns_the_screen();
     let keys = with(|state| {
         let _ = unsafe { KillTimer(None, state.timer) };
         state.timer = 0;
