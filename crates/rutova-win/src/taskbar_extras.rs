@@ -26,7 +26,7 @@ use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyS
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, EnumWindows, GetAncestor, GetClassNameW, GetMessageW, GetWindow, GetWindowLongPtrW,
     GetWindowThreadProcessId, IsWindowVisible, PeekMessageW, PostMessageW, PostThreadMessageW, SetWindowsHookExW,
-    UnhookWindowsHookEx, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GW_OWNER, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT,
+    UnhookWindowsHookEx, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GW_OWNER, MSG, MSLLHOOKSTRUCT,
     PM_NOREMOVE, SC_CLOSE, WH_MOUSE_LL, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_QUIT, WM_SYSCOMMAND, WS_EX_APPWINDOW,
     WS_EX_TOOLWINDOW,
 };
@@ -195,6 +195,7 @@ fn close_at(automation: &IUIAutomation, at: POINT) -> bool {
 
 // The middle mouse button
 
+/// Marks our own clicks, so they are not answered twice.
 const MARK: usize = 0x5255_544D;
 
 thread_local! {
@@ -211,7 +212,7 @@ unsafe extern "system" fn on_mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     let message = w.0 as u32;
     if code >= 0 && matches!(message, WM_MBUTTONDOWN | WM_MBUTTONUP) {
         let seen = &*(l.0 as *const MSLLHOOKSTRUCT);
-        if seen.flags & LLMHF_INJECTED == 0 {
+        if seen.dwExtraInfo != MARK {
             if message == WM_MBUTTONDOWN && over_taskbar(seen.pt) {
                 HELD.set(true);
                 return LRESULT(1);

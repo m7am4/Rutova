@@ -268,6 +268,21 @@ unsafe fn monitor_work_area_dips() -> Option<(f64, f64)> {
     Some((px_w / scale, px_h / scale))
 }
 
+/// Parts that every Start has; anything else of some size beside them is a panel.
+fn is_start_itself(name: &str) -> bool {
+    matches!(
+        name,
+        "FrameRoot"
+            | "AnimationRoot"
+            | "MainMenu"
+            | "StartDropShadow"
+            | "DropShadowDismissTarget"
+            | "MainMenuHighContrastBorder"
+            | "MaxHeightEnforcer"
+            | "CloseStartAccessibleButton"
+    )
+}
+
 /// A closed phone panel is still in Start, but it has no width.
 fn open_panel_width(actual: f64) -> f64 {
     if actual >= 80.0 {
@@ -317,17 +332,7 @@ unsafe fn detect_visible_companion_width(
                     if ui_is_visible(child) {
                         let cn = fe_get_name(child);
                         let ct = insp_get_class_name(child);
-                        let is_known_chrome = matches!(
-                            cn.as_str(),
-                            "MainMenu"
-                                | "StartDropShadow"
-                                | "DropShadowDismissTarget"
-                                | "MainMenuHighContrastBorder"
-                                | "MaxHeightEnforcer"
-                                | "CloseStartAccessibleButton"
-                                | "AnimationRoot"
-                        );
-                        if !is_known_chrome {
+                        if !is_start_itself(&cn) {
                             let cn_low = cn.to_ascii_lowercase();
                             let ct_low = ct.to_ascii_lowercase();
                             let is_companion_named = !cn_low.contains("showhide")
@@ -3894,6 +3899,8 @@ mod tests {
     fn a_closed_phone_panel_does_not_count() {
         assert_eq!(open_panel_width(0.0), 0.0);
         assert_eq!(open_panel_width(320.0), 320.0);
+        assert!(is_start_itself("FrameRoot"));
+        assert!(!is_start_itself("RightCompanionContainerGrid"));
     }
 
     #[test]
