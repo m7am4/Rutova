@@ -114,6 +114,7 @@ const SEEN_MESSAGE: u32 = WM_APP + 50;
 const LOOK_AGAIN: Duration = Duration::from_secs(20);
 const WHEEL_STEP: f32 = 84.0;
 const TIMER_DESKTOP_DEBOUNCE: usize = 5;
+const TIMER_LOOK: usize = 7;
 
 const BROWSE: i32 = 100;
 const APPLY: i32 = 101;
@@ -2126,6 +2127,7 @@ impl App {
                         f32::from(h_px) / height as f32,
                     ),
                     picked: picked == Some(index),
+                    locked: w.locked || self.widgets.global_locked,
                     hover: self
                         .desk_hover
                         .filter(|hover| hover.0 == index)
@@ -2607,17 +2609,19 @@ impl App {
             .then(|| self.library.find(&self.current_asset))
             .flatten()
             .map(|index| PathBuf::from(text(&self.library.entries[index], "poster", "")));
-        let (raw, slot, hud) = (self.window.0 as isize, Arc::clone(&self.seen_pending), self.taskbar_hud.clone());
+        let (raw, slot) = (self.window.0 as isize, Arc::clone(&self.seen_pending));
+        let widgets = self.widgets.widgets.clone();
         let read = move || {
-            let mut telemetry = rutova_win::telemetry::SystemTelemetry::new();
-            telemetry.sample(&hud);
             let picture = if ours { poster } else { rutova_win::real_desk::windows_wallpaper() };
+            let shown = picture.as_deref().map(|path| path.to_string_lossy().into_owned()).unwrap_or_default();
+            let facts = std::thread::spawn(move || rutova_win::widgets::use_real_facts(&widgets, &shown));
             let wallpaper = picture.and_then(|path| imaging::read_still(&path, 1280, 720).ok()).map(Arc::new);
             let desk = rutova_win::real_desk::read();
-            desktop_preview::Seen { desk, wallpaper, sample: Some(telemetry.sample(&hud)) }
+            desktop_preview::Seen { desk, wallpaper, sample: facts.join().ok() }
         };
         if self.still_capture {
             self.seen = Arc::new(read());
+            self.clear_widget_previews();
             self.looked_at = Some(Instant::now());
             self.looking = false;
             return;
@@ -2639,11 +2643,18 @@ impl App {
         };
         let old = std::mem::replace(&mut self.seen, Arc::new(new));
         let desk = &old.desk;
-        let named = desk.pins.iter().flatten().chain(&desk.apps).chain(&desk.recent).map(|one| &one.icon);
+        let grouped = desk.groups.iter().flat_map(|group| &group.apps);
+        let named = desk.pins.iter().flatten().chain(grouped).chain(&desk.recent).map(|one| &one.icon);
         let icons = desk.buttons.iter().map(|button| &button.icon).chain(named);
         for still in icons.chain([&old.wallpaper]).flatten() {
             self.canvas.remove_image(still.id);
         }
+        self.clear_widget_previews();
+        if self.page == layout::PAGE_WIDGETS {
+            self.ensure_wgt_previews();
+        }
+        let seconds = u64::from(rutova_win::real_desk::seconds_to_next_minute());
+        unsafe { SetTimer(Some(self.window), TIMER_LOOK, seconds as u32 * 1000 + 200, None) };
         self.repaint();
     }
 
@@ -2991,7 +3002,7 @@ impl App {
             .collect();
         for entry in needed {
             if !self.wgt_thumbs.contains_key(entry.slug) {
-                let new = WidgetInstance::from_catalog(entry, String::new(), 0, 0);
+                let new = rutova_win::widgets::new_widget(entry, String::new(), 0, 0);
                 if let Some(still) = render_widget_cutout(entry, &new, 1.0) {
                     self.wgt_thumbs.insert(entry.slug, Arc::new(still));
                 }
@@ -4470,11 +4481,12 @@ impl App {
 
         let wgt_enabled = self.widgets.enabled;
         let wgt_global_lock = self.widgets.global_locked;
+        let wgt_all_locked = all_locked(&self.widgets);
         if let Some(widget) = self.control_mut(CHK_WGT_ENABLED) {
             widget.text = check_text(wgt_enabled, "Show widgets");
         }
         if let Some(widget) = self.control_mut(BTN_WGT_LOCK_ALL) {
-            widget.text = if wgt_global_lock {
+            widget.text = if wgt_all_locked {
                 "Unlock all".into()
             } else {
                 "Lock all".into()
@@ -4531,7 +4543,7 @@ impl App {
                 }
             }
             if let Some(widget) = self.control_mut(CHK_WGT_LOCK_ONE) {
-                widget.text = check_text(w.locked, "Lock in place");
+                widget.text = check_text(w.locked || wgt_global_lock, "Lock in place");
             }
             if let Some(widget) = self.control_mut(BTN_WGT_TOGGLE_VIS) {
                 widget.text = if w.enabled { "Hide" } else { "Show" }.into();
@@ -5381,7 +5393,7 @@ impl App {
                         })
                     || (widget.id == TASKBAR_CUSTOM && taskbar_is_custom(&self.taskbar))
                     || (widget.id == START_CUSTOM && start_is_custom(&self.start_menu))
-                    || (widget.id == BTN_WGT_LOCK_ALL && self.widgets.global_locked)
+                    || (widget.id == BTN_WGT_LOCK_ALL && all_locked(&self.widgets))
                     || (widget.id == BTN_WGT_CAT_ALL && self.wgt_category_filter == -1)
                     || (0..WGT_CATEGORIES.len() as i32)
                         .any(|i| widget.id == category_button(i) && self.wgt_category_filter == i)
@@ -6307,6 +6319,15 @@ impl App {
             WM_DISPLAYCHANGE => {
                 self.mapping_dirty = true;
                 self.job("status", true);
+                LRESULT(0)
+            }
+            WM_TIMER if w.0 == TIMER_LOOK => {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), TIMER_LOOK);
+                    if GetForegroundWindow() == hwnd {
+                        self.look_at_desk();
+                    }
+                }
                 LRESULT(0)
             }
             WM_TIMER => {
@@ -8385,7 +8406,8 @@ impl App {
             return true;
         }
         if id == BTN_WGT_LOCK_ALL {
-            self.widgets.global_locked = !self.widgets.global_locked;
+            let lock = !all_locked(&self.widgets);
+            lock_all(&mut self.widgets, lock);
             self.apply_locks();
             return true;
         }
@@ -8416,6 +8438,7 @@ impl App {
         if id == BTN_WGT_STARTER {
             let (wl, wt, ww, wh) = self.primary_work_area_dip();
             let mut pack = WidgetsSettings::starter_pack(ww, wh);
+            pack.widgets.iter_mut().for_each(rutova_win::widgets::follow_windows_clock);
             for w in &mut pack.widgets {
                 w.x += wl;
                 w.y += wt;
@@ -8455,7 +8478,7 @@ impl App {
         }
         if id == CHK_WGT_LOCK_ONE {
             if let Some(idx) = self.selected_widget_index() {
-                self.widgets.widgets[idx].locked = !self.widgets.widgets[idx].locked;
+                turn_lock(&mut self.widgets, idx);
                 self.apply_locks();
             }
             return true;
@@ -8990,7 +9013,7 @@ impl App {
         );
         self.widgets
             .widgets
-            .push(WidgetInstance::from_catalog(entry, uid, wl + sx, wt + sy));
+            .push(rutova_win::widgets::new_widget(entry, uid, wl + sx, wt + sy));
         self.widgets.enabled = true;
         self.wgt_loaded_uid.clear();
         let next_sel = self.widgets.widgets.len() as i32 - 1;
@@ -11103,6 +11126,30 @@ fn runtime_executable() -> Result<PathBuf> {
     ))
 }
 
+// Locks
+
+fn all_locked(settings: &WidgetsSettings) -> bool {
+    settings.global_locked || (!settings.widgets.is_empty() && settings.widgets.iter().all(|w| w.locked))
+}
+
+fn lock_all(settings: &mut WidgetsSettings, lock: bool) {
+    settings.global_locked = lock;
+    for w in &mut settings.widgets {
+        w.locked = lock;
+    }
+}
+
+/// Turns the lock of one widget; the others stay as they are.
+fn turn_lock(settings: &mut WidgetsSettings, index: usize) {
+    if settings.global_locked {
+        lock_all(settings, true);
+        settings.global_locked = false;
+    }
+    if let Some(w) = settings.widgets.get_mut(index) {
+        w.locked = !w.locked;
+    }
+}
+
 /// Takes over which widgets are locked, and tells whether that changed anything.
 fn copy_locks(from: &WidgetsSettings, to: &mut WidgetsSettings) -> bool {
     let mut changed = to.global_locked != from.global_locked;
@@ -11128,7 +11175,22 @@ fn zoom_range(w: f32, h: f32) -> (f32, f32, f32) {
 
 #[cfg(test)]
 mod zoom_tests {
-    use super::{layout, zoom_range};
+    use super::{all_locked, layout, lock_all, turn_lock, zoom_range, WidgetsSettings};
+
+    #[test]
+    fn the_lock_of_all_and_the_lock_of_one_agree() {
+        let mut set = WidgetsSettings::starter_pack(1920, 1080);
+        assert!(!all_locked(&set));
+        set.global_locked = true;
+        turn_lock(&mut set, 1);
+        assert!(!all_locked(&set) && !set.widgets[1].locked && set.widgets[0].locked);
+        turn_lock(&mut set, 1);
+        assert!(all_locked(&set));
+        lock_all(&mut set, false);
+        assert!(!set.global_locked && set.widgets.iter().all(|w| !w.locked));
+        lock_all(&mut set, true);
+        assert!(set.widgets.iter().all(|w| w.locked));
+    }
 
     #[test]
     fn a_larger_window_gets_a_larger_interface_that_still_fits() {

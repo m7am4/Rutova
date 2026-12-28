@@ -18,14 +18,14 @@ Policies inspect window identities, geometry, visibility and foreground state; t
 
 **Notes and focus (search bar).** Notes are readable text files in `%LOCALAPPDATA%\Rutova\notes`; deleted ones stay in `notes\deleted` for 30 days. Focus groups are in `search-focus.json`. While a focus session blocks web sites, and only then, the search bar reads the address shown in the browser window in front to compare it with your list. The address is never saved, logged or sent.
 
-**Order of apps (search bar).** To put your most used apps first, the search bar reads the count that Windows keeps for its own Start: how often and how long you used each app. It is read again each time the bar opens, never copied to a file and never sent anywhere.
+**Order of apps (search bar).** To put your most used apps first, the search bar reads the count that Windows keeps for its own Start: how often and how long you used each app. It is read again each time the bar opens, never copied to a file and never sent anywhere. The Desktop page reads it too, with your newest apps and files, to draw your own Start in its preview.
 
 **Windows key, hyper key and quitting apps (search bar).** While a tap of the Windows key opens the bar, or a hyper key is set, the search bar sees every key press to notice that one key; it saves none of them and sends none anywhere. The Windows key is on at first, and the Search page turns it off. For apps you told it to quit, it notices when they were last in front. The hyper key and quitting apps are off at first.
 
 **Online answers (search bar).** These go online only when you use them, and one switch, **Online answers** on the Search page, turns them off:
 
 - *Money* reads the day's rates from frankfurter.dev. The request says nothing about your question. The rates of last time stay in `search-rates.json`, so that money works without internet.
-- *Weather* sends the town you ask for to open-meteo.com. Without a town, geojs.io first tells where your internet address is, as the weather widget on the desktop does.
+- *Weather* sends the town you ask for to open-meteo.com. Without a town, geojs.io (or ipwho.is) first tells where your internet address is, as the weather widget on the desktop does. The **Widgets** and **Desktop** pages of the app ask for it the same way, at most every half hour, so that their pictures show your real weather.
 - *Shares* sends the short name of the share to Yahoo Finance.
 - *Translate* sends the text you type on the Translate page to mymemory.translated.net, a moment after you stop typing. Do not translate secrets with it.
 

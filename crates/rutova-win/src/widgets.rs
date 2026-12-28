@@ -1648,7 +1648,89 @@ pub fn render_widget_cutout(
     Some(crate::imaging::Still::new_premultiplied(w as u32, h as u32, pixels))
 }
 
-/// Draws a widget with sample data.
+/// A new widget; its clock counts to 12 or 24 as Windows does.
+pub fn new_widget(entry: &rutova_core::widgets::WidgetCatalogEntry, uid: String, x: i32, y: i32) -> WidgetInstance {
+    let mut widget = WidgetInstance::from_catalog(entry, uid, x, y);
+    follow_windows_clock(&mut widget);
+    widget
+}
+
+pub fn follow_windows_clock(widget: &mut WidgetInstance) {
+    if matches!(widget.param.as_str(), "12h" | "24h") {
+        widget.param = if crate::real_desk::counts_to_12() { "12h" } else { "24h" }.into();
+    }
+}
+
+/// What this PC has, for the pictures of the widgets in the app:
+struct RealFacts {
+    sample: TelemetrySample,
+    spark: crate::widget_providers::SparklineHistory,
+    hw_specs: crate::widget_providers::HardwareSpecs,
+    uptime: u64,
+    net: crate::telemetry::NetAdapterInfo,
+    drives: Vec<crate::widget_providers::DriveUsage>,
+    display: crate::widget_providers::DisplayInfo,
+    power: crate::widget_providers::PowerAndBtSnapshot,
+    audio: AudioState,
+    weather: std::collections::HashMap<String, crate::widget_providers::WeatherData>,
+    music: Option<(crate::widget_providers::MediaSessionInfo, Option<Arc<crate::imaging::Still>>)>,
+    photo: (String, Option<Arc<crate::imaging::Still>>),
+}
+
+static REAL_FACTS: Mutex<Option<Arc<RealFacts>>> = Mutex::new(None);
+
+fn weather_town(widget: &WidgetInstance) -> String {
+    match widget.param.trim() {
+        "" => "auto".into(),
+        town => town.to_ascii_lowercase(),
+    }
+}
+
+/// Reads this PC once, so that the pictures show its time, weather, music and numbers.
+/// Takes a moment, so it belongs on a thread of its own.
+pub fn use_real_facts(widgets: &[WidgetInstance], poster: &str) -> TelemetrySample {
+    let _com = crate::real_desk::Com::start();
+    let mut telemetry = SystemTelemetry::new();
+    let mut music = MediaSessionWorker::new();
+    music.set_enabled(true);
+    music.set_cover_wanted(true);
+    let _ = telemetry.sample_mask(true, true, true, true, true, true, true);
+    let mut towns: Vec<String> = widgets.iter().filter(|one| shows_weather(&one.kind)).map(weather_town).collect();
+    towns.push("auto".into());
+    towns.sort();
+    towns.dedup();
+    let started = Instant::now();
+    let weather = crate::widget_providers::weather_now(&towns);
+    while started.elapsed() < Duration::from_millis(900) && !(music.info().active && music.cover().is_some()) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let sample = telemetry.sample_mask(true, true, true, true, true, true, true);
+    let mut spark = crate::widget_providers::SparklineHistory::default();
+    for _ in 0..8 {
+        spark.push(&sample);
+    }
+    let mut brightness = BrightnessController::new();
+    brightness.refresh();
+    let playing = music.info();
+    let facts = RealFacts {
+        spark,
+        hw_specs: read_hardware_specs(&mut telemetry),
+        uptime: system_uptime_secs(),
+        net: telemetry.net_adapter_info(),
+        drives: scan_fixed_drives(""),
+        display: read_primary_display_mode(),
+        power: read_power_snapshot(true),
+        audio: read_audio_and_quick_state(&brightness),
+        weather,
+        music: playing.active.then(|| (playing, music.cover())),
+        photo: PhotoFrameCache::default().get_photo("", poster, false),
+        sample: sample.clone(),
+    };
+    *REAL_FACTS.lock().unwrap_or_else(|lost| lost.into_inner()) = Some(Arc::new(facts));
+    sample
+}
+
+/// Draws a widget with what this PC has, or with sample data while that is not known.
 fn widget_sample_pixels(
     entry: &rutova_core::widgets::WidgetCatalogEntry,
     override_instance: Option<&WidgetInstance>,
@@ -1663,7 +1745,7 @@ fn widget_sample_pixels(
 
     let inst = match override_instance {
         Some(o) => o.clone(),
-        None => WidgetInstance::from_catalog(entry, format!("prev_{}", entry.slug), 0, 0),
+        None => new_widget(entry, format!("prev_{}", entry.slug), 0, 0),
     };
 
     let sample = TelemetrySample {
@@ -1804,41 +1886,59 @@ fn widget_sample_pixels(
         None
     };
 
+    let facts = REAL_FACTS.lock().ok().and_then(|facts| facts.clone());
+    let real = facts.as_deref();
+    let mut now = windows::Win32::Foundation::SYSTEMTIME {
+        wYear: 2026,
+        wMonth: 12,
+        wDay: 14,
+        wDayOfWeek: 1,
+        wHour: 10,
+        wMinute: 9,
+        wSecond: 24,
+        ..Default::default()
+    };
+    let mut world = now;
+    if real.is_some() {
+        (now, world) = unsafe { (GetLocalTime(), GetSystemTime()) };
+    }
+    let music = real.and_then(|real| real.music.as_ref());
+
     let rdata = WidgetRenderData {
-        year: 2026,
-        month: 12,
-        day: 14,
-        dow: 1,
-        hour24: 10,
-        minute: 9,
-        second: 24,
-        utc_hour24: 10,
-        utc_minute: 9,
+        year: i32::from(now.wYear),
+        month: u32::from(now.wMonth),
+        day: u32::from(now.wDay),
+        dow: u32::from(now.wDayOfWeek),
+        hour24: u32::from(now.wHour),
+        minute: u32::from(now.wMinute),
+        second: u32::from(now.wSecond),
+        utc_hour24: u32::from(world.wHour),
+        utc_minute: u32::from(world.wMinute),
         flip_anim_t: 1.0,
-        sample: &sample,
-        sparkline: &spark,
-        hw_specs: &hw_specs,
-        uptime_secs: 18_420,
-        net_info: &net_info,
+        sample: real.map_or(&sample, |real| &real.sample),
+        sparkline: real.map_or(&spark, |real| &real.spark),
+        hw_specs: real.map_or(&hw_specs, |real| &real.hw_specs),
+        uptime_secs: real.map_or(18_420, |real| real.uptime),
+        net_info: real.map_or(&net_info, |real| &real.net),
         ping_ms: Some(12),
-        drives: &drives,
-        display: &disp,
+        drives: real.map_or(&drives[..], |real| &real.drives),
+        display: real.map_or(&disp, |real| &real.display),
         wallpaper_fps: 30.0,
         wallpaper_state: "desktop-tools",
-        power: &pwr,
-        audio: &audio,
-        weather: Some(&weather),
+        power: real.map_or(&pwr, |real| &real.power),
+        audio: real.map_or(&audio, |real| &real.audio),
+        weather: real.map_or(Some(&weather), |real| real.weather.get(&weather_town(&inst))),
         tickers: &tickers,
-        media: &media,
-        cover: cover.as_ref(),
+        media: music.map_or(&media, |music| &music.0),
+        cover: music.map_or(cover.as_ref(), |music| music.1.as_ref()),
         spectrum: &demo_spec,
         spectrum_active: true,
         focus_elapsed_sec: 420,
         focus_running: true,
-        cal_year: 2026,
-        cal_month: 12,
-        photo_caption: "Kyoto Dusk",
-        photo_still: photo.as_ref(),
+        cal_year: i32::from(now.wYear),
+        cal_month: u32::from(now.wMonth),
+        photo_caption: real.map_or("Kyoto Dusk", |real| &real.photo.0),
+        photo_still: real.and_then(|real| real.photo.1.as_ref()).filter(|_| photo.is_some()).or(photo.as_ref()),
         dock_icons: &[],
         spotlight_active: false,
         spotlight_query: "=24*365",

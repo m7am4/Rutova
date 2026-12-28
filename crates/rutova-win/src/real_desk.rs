@@ -3,17 +3,22 @@
 use crate::imaging::Still;
 use crate::shell_icons::item_icon;
 use crate::to_wide;
+use crate::habits;
 use rutova_core::Json;
 use std::ffi::c_void;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 use windows::core::{w, IUnknown, Interface, GUID, HRESULT, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::Globalization::{GetDateFormatEx, GetTimeFormatEx, DATE_SHORTDATE, TIME_NOSECONDS};
+use windows::Win32::Globalization::{GetDateFormatEx, GetLocaleInfoEx, GetTimeFormatEx, DATE_SHORTDATE, LOCALE_ITIME, TIME_NOSECONDS};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, CLSCTX_INPROC_SERVER,
     COINIT_APARTMENTTHREADED,
 };
+use windows::Win32::Security::Authentication::Identity::{GetUserNameExW, NameDisplay};
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::UI::Accessibility::{CUIAutomation8, IUIAutomation, TreeScope_Descendants};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{
@@ -27,13 +32,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const MOST_BUTTONS: usize = 24;
 const MOST_PINS: usize = 16;
-const MOST_APPS: usize = 32;
+const MOST_GROUPS: usize = 8;
+const MOST_IN_GROUP: usize = 7;
+const MOST_NEW: usize = 3;
 const MOST_RECENT: usize = 6;
+const DAY: u64 = 86_400;
 const ICON: u32 = 48;
 
 #[derive(Clone)]
 pub struct Named {
     pub name: String,
+    /// What Start writes under it.
+    pub note: String,
     pub icon: Option<Arc<Still>>,
 }
 
@@ -46,6 +56,12 @@ pub struct BarButton {
     pub icon: Option<Arc<Still>>,
 }
 
+#[derive(Clone)]
+pub struct Group {
+    pub name: &'static str,
+    pub apps: Vec<Named>,
+}
+
 #[derive(Clone, Default)]
 pub struct RealDesk {
     pub bar_wide: f32,
@@ -54,7 +70,9 @@ pub struct RealDesk {
     pub tray: Option<(f32, f32)>,
     /// None when Windows does not say what is pinned.
     pub pins: Option<Vec<Named>>,
-    pub apps: Vec<Named>,
+    /// All apps the way Start sorts them.
+    pub groups: Vec<Group>,
+    pub user: String,
     pub recent: Vec<Named>,
 }
 
@@ -69,6 +87,17 @@ pub fn clock() -> (String, String) {
     };
     let text = |of: &[u16], len: i32| String::from_utf16_lossy(&of[..(len.max(1) - 1) as usize]);
     (text(&time, time_len), text(&date, date_len))
+}
+
+/// Whether Windows writes 8:15 PM and not 20:15.
+pub fn counts_to_12() -> bool {
+    let mut said = [0u16; 8];
+    let read = unsafe { GetLocaleInfoEx(PCWSTR::null(), LOCALE_ITIME, Some(&mut said)) };
+    read > 1 && said[0] == u16::from(b'0')
+}
+
+pub fn seconds_to_next_minute() -> u16 {
+    60 - unsafe { GetLocalTime() }.wSecond.min(59)
 }
 
 /// The picture Windows itself shows on the desktop.
@@ -88,7 +117,13 @@ pub fn windows_wallpaper() -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
-struct Com(bool);
+pub(crate) struct Com(bool);
+
+impl Com {
+    pub(crate) fn start() -> Self {
+        Self(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok())
+    }
+}
 
 impl Drop for Com {
     fn drop(&mut self) {
@@ -100,12 +135,14 @@ impl Drop for Com {
 
 /// Takes a moment, so it belongs on a thread of its own.
 pub fn read() -> RealDesk {
-    let _com = Com(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok());
+    let _com = Com::start();
     let mut desk = RealDesk::default();
     taskbar(&mut desk);
     desk.pins = pinned();
-    desk.apps = apps();
-    desk.recent = recent();
+    let apps = apps();
+    desk.groups = groups(&apps);
+    desk.recent = recent(&apps);
+    desk.user = user();
     desk
 }
 
@@ -220,7 +257,7 @@ fn named(id: &str) -> Named {
         windows::Win32::UI::Shell::SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(wide.as_ptr()), None)
     };
     let name = item.ok().map(|item| shown_name(&item, true)).unwrap_or_default();
-    Named { name, icon: item_icon(id, ICON).map(Arc::new) }
+    Named { name, note: String::new(), icon: item_icon(id, ICON).map(Arc::new) }
 }
 
 fn shown_name(item: &IShellItem, nice: bool) -> String {
@@ -234,8 +271,8 @@ fn shown_name(item: &IShellItem, nice: bool) -> String {
     out
 }
 
-/// Some of the installed apps, by name.
-fn apps() -> Vec<Named> {
+/// Name and id of the installed apps.
+fn apps() -> Vec<(String, String)> {
     let all = || -> windows::core::Result<Vec<(String, String)>> {
         let folder: IShellItem = unsafe { SHGetKnownFolderItem(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None) }?;
         let list: IEnumShellItems = unsafe { folder.BindToHandler(None, &BHID_EnumItems) }?;
@@ -252,34 +289,183 @@ fn apps() -> Vec<Named> {
         Ok(found)
     };
     let mut found = all().unwrap_or_default();
-    found.retain(|(name, id)| !name.is_empty() && !id.contains("://") && !name.to_lowercase().contains("uninstall"));
+    found.retain(|(name, _)| !name.is_empty());
     found.sort_by_cached_key(|(name, _)| name.to_lowercase());
-    let step = (found.len() / MOST_APPS).max(1);
-    let some = found.into_iter().step_by(step).take(MOST_APPS);
-    some.map(|(name, id)| Named { name, icon: app_icon(&id) }).collect()
+    found
 }
 
-/// The files opened last.
-fn recent() -> Vec<Named> {
-    let Some(folder) = std::env::var_os("APPDATA").map(PathBuf::from) else {
-        return Vec::new();
+const OTHER: &str = "Other";
+
+/// Start's own number for the kind of an app.
+fn group_name(kind: Option<u32>) -> &'static str {
+    match kind {
+        Some(1) => "Accessibility",
+        Some(2 | 13) => "Productivity",
+        Some(3) => "Games",
+        Some(5) => "Security",
+        Some(6) => "Personalization",
+        Some(7) => "Photo & Video",
+        Some(8) => "Social",
+        Some(9) => "Utilities & Tools",
+        Some(15) => "Developer Tools",
+        Some(16) => "Entertainment",
+        Some(17) => "Music",
+        _ => OTHER,
+    }
+}
+
+fn kind_of(id: &str) -> Option<u32> {
+    let sort = if id.contains('!') { 'P' } else { 'W' };
+    let path = to_wide(&format!("Software\\Microsoft\\Windows\\CurrentVersion\\Start\\TileProperties\\{sort}~{id}"));
+    let (mut kind, mut size) = (0u32, 4u32);
+    let place = Some(&mut kind as *mut u32 as *mut c_void);
+    let read = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, PCWSTR(path.as_ptr()), w!("Category"), RRF_RT_REG_DWORD, None, place, Some(&mut size))
     };
-    let Ok(entries) = std::fs::read_dir(folder.join("Microsoft\\Windows\\Recent")) else {
-        return Vec::new();
-    };
-    let mut links: Vec<_> = entries
+    read.is_ok().then_some(kind)
+}
+
+/// How much an app was used lately, and how long ago in days.
+#[derive(Clone, Copy)]
+struct Use(f64, f64);
+
+const NEVER: Use = Use(0.0, f64::INFINITY);
+
+impl Use {
+    fn weight(self) -> f64 {
+        (self.0 + 0.01) / (1.0 + self.1 / 7.0)
+    }
+}
+
+/// Puts every app in its group; groups of one or two apps join the others, as in Start.
+fn sorted<'a>(apps: impl Iterator<Item = (&'a str, Use, &'static str)>) -> Vec<(&'static str, Vec<&'a str>)> {
+    let mut groups: Vec<(&'static str, Vec<(&str, Use)>)> = Vec::new();
+    for (id, used, name) in apps {
+        match groups.iter_mut().find(|group| group.0 == name) {
+            Some(group) => group.1.push((id, used)),
+            None => groups.push((name, vec![(id, used)])),
+        }
+    }
+    let (mut groups, small): (Vec<_>, Vec<_>) = groups.into_iter().partition(|(name, apps)| *name == OTHER || apps.len() > 2);
+    let left: Vec<_> = small.into_iter().flat_map(|(_, apps)| apps).collect();
+    match groups.iter_mut().find(|group| group.0 == OTHER) {
+        Some(other) => other.1.extend(left),
+        None if !left.is_empty() => groups.push((OTHER, left)),
+        None => {}
+    }
+    for (_, apps) in &mut groups {
+        apps.sort_by(|a, b| b.1.weight().total_cmp(&a.1.weight()));
+    }
+    let last = |apps: &[(&str, Use)]| apps.iter().map(|app| app.1 .1).fold(f64::INFINITY, f64::min);
+    groups.sort_by(|a, b| last(&a.1).total_cmp(&last(&b.1)).then(b.1.len().cmp(&a.1.len())));
+    groups.into_iter().map(|(name, apps)| (name, apps.into_iter().map(|app| app.0).collect())).collect()
+}
+
+fn groups(apps: &[(String, String)]) -> Vec<Group> {
+    let used = habits::seen(apps.iter().map(|(_, id)| (&**id, &**id)));
+    let now = SystemTime::UNIX_EPOCH.elapsed().map_or(0, |time| time.as_secs()) as i64;
+    let known = |id: &str| used.get(id).map_or(NEVER, |used| Use(used.count, (now - used.last).max(0) as f64 / DAY as f64));
+    let kinds = apps.iter().map(|(_, id)| (&**id, known(id), group_name(kind_of(id))));
+    sorted(kinds)
+        .into_iter()
+        .take(MOST_GROUPS)
+        .map(|(name, ids)| Group {
+            name,
+            apps: ids
+                .into_iter()
+                .take(MOST_IN_GROUP)
+                .map(|id| Named { name: String::new(), note: String::new(), icon: app_icon(id) })
+                .collect(),
+        })
+        .collect()
+}
+
+fn user() -> String {
+    let mut name = [0u16; 256];
+    let mut size = name.len() as u32;
+    let known = unsafe { GetUserNameExW(NameDisplay, Some(PWSTR(name.as_mut_ptr())), &mut size) };
+    if known && size > 0 {
+        return String::from_utf16_lossy(&name[..size as usize]);
+    }
+    std::env::var("USERNAME").unwrap_or_default()
+}
+
+/// How long ago, as Start says it.
+fn ago(seconds: u64) -> String {
+    match seconds {
+        0..60 => "Just now".into(),
+        60..3600 => format!("{}m ago", seconds / 60),
+        3600..DAY => format!("{}h ago", seconds / 3600),
+        _ if seconds < 2 * DAY => "Yesterday".into(),
+        _ => format!("{}d ago", seconds / DAY),
+    }
+}
+
+fn age(time: std::io::Result<SystemTime>) -> Option<u64> {
+    Some(time.ok()?.elapsed().unwrap_or_default().as_secs())
+}
+
+fn shortcuts(folder: &Path, deep: u8, found: &mut Vec<(String, u64)>) {
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if deep > 0 {
+                shortcuts(&path, deep - 1, found);
+            }
+        } else if let Some(age) = entry.metadata().ok().and_then(|about| age(about.created())) {
+            found.push((path.file_stem().unwrap_or_default().to_string_lossy().to_lowercase(), age));
+        }
+    }
+}
+
+/// The apps that came last.
+fn new_apps(apps: &[(String, String)]) -> Vec<Named> {
+    let folder = |name: &str| std::env::var_os(name).map(PathBuf::from).unwrap_or_default();
+    let mut links = Vec::new();
+    for start in ["APPDATA", "ProgramData"] {
+        shortcuts(&folder(start).join("Microsoft\\Windows\\Start Menu\\Programs"), 3, &mut links);
+    }
+    let packages = folder("LOCALAPPDATA").join("Packages");
+    let mut new: Vec<_> = apps
+        .iter()
+        .filter_map(|(name, id)| {
+            let came = match id.split_once('!') {
+                Some((family, _)) => age(std::fs::metadata(packages.join(family)).ok()?.created())?,
+                None => links.iter().filter(|link| link.0 == name.to_lowercase()).map(|link| link.1).min()?,
+            };
+            (came < 7 * DAY).then_some((came, name, id))
+        })
+        .collect();
+    new.sort_by_key(|app| app.0);
+    new.into_iter()
+        .take(MOST_NEW)
+        .map(|(_, name, id)| Named { name: name.clone(), note: "Recently added".into(), icon: app_icon(id) })
+        .collect()
+}
+
+/// New apps and the files opened last.
+fn recent(apps: &[(String, String)]) -> Vec<Named> {
+    let mut shown = new_apps(apps);
+    let folder = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_default();
+    let mut links: Vec<_> = std::fs::read_dir(folder.join("Microsoft\\Windows\\Recent"))
+        .into_iter()
+        .flatten()
         .flatten()
         .filter(|entry| entry.path().extension().is_some_and(|end| end.eq_ignore_ascii_case("lnk")))
-        .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
+        .filter_map(|entry| Some((age(entry.metadata().ok()?.modified())?, entry.path())))
         .collect();
-    links.sort_by_key(|link| std::cmp::Reverse(link.0));
-    links
+    links.sort_by_key(|link| link.0);
+    let files = links
         .into_iter()
-        .map(|(_, path)| (path.file_stem().unwrap_or_default().to_string_lossy().to_string(), path))
-        .filter(|(name, _)| name.contains('.') && !name.contains("--"))
-        .take(MOST_RECENT)
-        .map(|(name, path)| Named { icon: item_icon(&path.to_string_lossy(), ICON).map(Arc::new), name })
-        .collect()
+        .map(|(age, path)| (path.file_stem().unwrap_or_default().to_string_lossy().to_string(), age, path))
+        .filter(|(name, ..)| name.contains('.') && !name.contains("--"))
+        .take(MOST_RECENT - shown.len());
+    shown.extend(files.map(|(name, age, path)| Named {
+        icon: item_icon(&path.to_string_lossy(), ICON).map(Arc::new),
+        note: ago(age),
+        name,
+    }));
+    shown
 }
 
 #[cfg(test)]
@@ -297,6 +483,26 @@ mod tests {
     }
 
     #[test]
+    fn apps_are_grouped_the_way_start_does_it() {
+        let app = |id, used, kind| (id, if used > 0.0 { Use(used, 10.0 - used) } else { NEVER }, group_name(kind));
+        let all = [
+            app("word", 1.0, Some(13)),
+            app("brave", 9.0, Some(2)),
+            app("files", 4.0, Some(13)),
+            app("chat", 2.0, Some(8)),
+            app("odd", 1.0, None),
+            app("snip", 1.0, Some(9)),
+            app("clock", 0.0, Some(9)),
+            app("sums", 0.0, Some(9)),
+        ];
+        let groups = sorted(all.into_iter());
+        assert_eq!(groups[0], ("Productivity", vec!["brave", "files", "word"]));
+        assert_eq!(groups[1], ("Other", vec!["chat", "odd"]));
+        assert_eq!(groups[2].0, "Utilities & Tools");
+        assert_eq!((ago(5), ago(7300), ago(100_000)), ("Just now".into(), "2h ago".into(), "Yesterday".into()));
+    }
+
+    #[test]
     #[ignore = "reads this PC"]
     fn live_what_this_pc_shows() {
         let started = std::time::Instant::now();
@@ -306,7 +512,18 @@ mod tests {
             println!("{} {:.0} {:.0} icon {}", b.start, b.x, b.w, b.icon.is_some());
         }
         println!("pins {:?}", desk.pins.as_ref().map(Vec::len));
-        println!("apps {} with icons {}", desk.apps.len(), desk.apps.iter().filter(|a| a.icon.is_some()).count());
+        println!("user {}", desk.user);
+        for group in &desk.groups {
+            println!("{}: {} with icons {}", group.name, group.apps.len(), group.apps.iter().filter(|a| a.icon.is_some()).count());
+        }
+        for one in &desk.recent {
+            println!("recent {} ({})", one.name, one.note);
+        }
+        let apps = apps();
+        let used = habits::read(apps.iter().map(|(_, id)| (&**id, &**id)));
+        for (name, id) in &apps {
+            println!("app {:?} {:.1} {name} [{id}]", kind_of(id), used.get(id).map_or(0.0, |u| u.count));
+        }
         println!("recent {} with icons {}", desk.recent.len(), desk.recent.iter().filter(|a| a.icon.is_some()).count());
     }
 }

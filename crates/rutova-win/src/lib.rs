@@ -10,6 +10,7 @@ pub mod fileio;
 pub mod handles;
 pub mod hotkeys;
 pub mod icon;
+pub mod habits;
 pub mod imaging;
 pub mod ipc;
 pub mod mapping;

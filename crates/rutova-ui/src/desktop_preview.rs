@@ -15,8 +15,6 @@ use std::sync::Arc;
 const PURE_BLACK: u32 = 0x000000;
 const SURFACE_LO: u32 = 0x1C1C1C;
 const SURFACE_TOP: u32 = 0x2A2A2A;
-const SURFACE_HI: u32 = 0x3A3A3A;
-const SURFACE_ACTIVE: u32 = 0x444444;
 const LINE_LIT: u32 = 0x606060;
 const FAINT: u32 = 0x6A6A6A;
 const TEXT2: u32 = 0xC8C8C8;
@@ -442,72 +440,95 @@ fn taskbar(c: &mut Canvas, screen: Rect, bar_h: f32, v: &View) {
     }
 }
 
+// Start, in the measures it has on a screen that is 1080 high
+
+const START_W: f32 = 828.0;
+const START_H: f32 = 854.0;
+const SIDE: f32 = 62.0;
+const TILE_STEP: f32 = 183.0;
+const EXAMPLE_GROUPS: [&str; 8] = [
+    "Productivity",
+    "Other",
+    "Utilities & Tools",
+    "Music",
+    "Entertainment",
+    "Developer Tools",
+    "Games",
+    "Accessibility",
+];
+
 /// Heights of the parts of the Start menu:
-fn start_menu_parts(unit: f32, sm: &StartMenuSettings, pins: usize) -> [f32; 5] {
-    let shown = |hidden: bool, h: f32| if sm.enabled && hidden { 0.0 } else { h * unit };
-    [
-        shown(sm.hide_search, 9.0),
-        [0.0, 15.0, 23.0][pins.div_ceil(8).min(2)] * unit,
-        shown(sm.hide_recommended, if pins == 0 { 21.0 } else { 14.0 }),
-        shown(sm.hide_all_apps, 17.0),
-        shown(sm.hide_footer, 9.0),
-    ]
-}
-
-fn start_menu_rect(screen: Rect, bar_h: f32, sm: &StartMenuSettings, pins: usize) -> Rect {
-    let unit = screen.h / 100.0;
-    let w = screen.w * start_menu_share(sm);
-    let h = if sm.enabled && sm.size == "windows" && !sm.hide_all_apps {
-        79.0 * unit
-    } else {
-        7.0 * unit + start_menu_parts(unit, sm, pins).iter().sum::<f32>()
+fn start_menu_parts(sm: &StartMenuSettings, pins: usize) -> [f32; 5] {
+    let hidden = |hide: bool| sm.enabled && hide;
+    let search = if hidden(sm.hide_search) { 24.0 } else { 100.0 };
+    let pinned = [0.0, 132.0, 216.0][pins.div_ceil(pin_columns(sm)).min(2)];
+    let recent = if hidden(sm.hide_recommended) { 0.0 } else { 184.0 };
+    let foot = if hidden(sm.hide_footer) { 14.0 } else { 64.0 };
+    let same_as_windows = !sm.enabled || sm.size == "windows";
+    let all = match hidden(sm.hide_all_apps) {
+        true => 0.0,
+        false if same_as_windows => START_H - search - pinned - recent - foot,
+        false => 252.0,
     };
-    Rect::new(
-        screen.x + (screen.w - w) / 2.0,
-        screen.bottom() - bar_h - 2.5 * unit - h,
-        w,
-        h,
-    )
+    [search, pinned, recent, all, foot]
 }
 
-fn start_menu_share(sm: &StartMenuSettings) -> f32 {
+fn start_menu_wide(sm: &StartMenuSettings) -> f32 {
     match (sm.enabled, sm.size.as_str()) {
-        (true, "compact") => 0.38,
-        (true, "wide") => 0.60,
-        _ => 0.48,
+        (true, "compact") => START_W * 0.8,
+        (true, "wide") => START_W * 1.25,
+        _ => START_W,
     }
 }
 
-/// A file or app with its name beside it.
-fn entry(c: &mut Canvas, icon: Rect, text: Rect, named: Option<&Named>, example: bool) {
-    if let Some(named) = named {
-        picture(c, icon, named.icon.as_ref(), 0);
-        let size = text.h * 0.30;
-        let mut name = named.name.clone();
-        while c.text_width(&name, size, false) > text.w && name.chars().count() > 4 {
-            name = name.chars().take(name.chars().count() - 2).collect::<String>() + "…";
+fn pin_columns(sm: &StartMenuSettings) -> usize {
+    ((start_menu_wide(sm) - 60.0) / 96.0) as usize
+}
+
+fn start_menu_rect(screen: Rect, bar_h: f32, sm: &StartMenuSettings, pins: usize) -> Rect {
+    let unit = screen.h / 1080.0;
+    let w = start_menu_wide(sm) * unit;
+    let h = start_menu_parts(sm, pins).iter().sum::<f32>() * unit;
+    Rect::new(screen.x + (screen.w - w) / 2.0, screen.bottom() - bar_h - 12.0 * unit - h, w, h)
+}
+
+/// Writes one line and shortens it when there is no room.
+fn line(c: &mut Canvas, text: &str, place: Rect, size: f32, colour: u32) {
+    let mut short = text.to_string();
+    while c.text_width(&short, size, false) > place.w && short.chars().count() > 4 {
+        short = short.chars().take(short.chars().count() - 2).collect::<String>() + "…";
+    }
+    c.label(&short, place, size, colour, false, false);
+}
+
+/// Four apps of a group; the last place holds the next four in small.
+fn group_tile(c: &mut Canvas, tile: Rect, unit: f32, apps: Option<&[Named]>, seed: usize) {
+    c.fill_rgba(tile, WHITE, 0.055, 9.0 * unit);
+    let count = apps.map_or(7, <[Named]>::len);
+    let mut icon = |x: f32, y: f32, size: f32, index: usize| {
+        if index < count {
+            let place = Rect::new(tile.x + (x - size / 2.0) * unit, tile.y + (y - size / 2.0) * unit, size * unit, size * unit);
+            picture(c, place, apps.and_then(|apps| apps[index].icon.as_ref()), index + seed);
         }
-        c.label(&name, text, size, TEXT, false, false);
-    } else if example {
-        c.fill(icon, TEXT2, 1.5);
-        c.fill(Rect::new(text.x, text.y + text.h * 0.36, text.w * 0.7, text.h * 0.28), TEXT2, 1.0);
+    };
+    icon(43.0, 43.0, 34.0, 0);
+    icon(111.0, 43.0, 34.0, 1);
+    icon(43.0, 111.0, 34.0, 2);
+    if count <= 4 {
+        icon(111.0, 111.0, 34.0, 3);
+        return;
+    }
+    for index in 0..4 {
+        icon(102.0 + (index % 2) as f32 * 19.0, 102.0 + (index / 2) as f32 * 19.0, 16.0, 3 + index);
     }
 }
 
 fn start_menu(c: &mut Canvas, screen: Rect, bar_h: f32, sm: &StartMenuSettings, desk: &RealDesk) {
     let on = sm.enabled;
-    let unit = screen.h / 100.0;
-    let pad = 3.5 * unit;
-    let [search_h, pinned_h, rec_h, all_h, foot_h] = start_menu_parts(unit, sm, pins(desk));
-    let (hide_search, hide_rec, hide_all, hide_foot) =
-        (search_h == 0.0, rec_h == 0.0, all_h == 0.0, foot_h == 0.0);
-    let share = start_menu_share(sm);
+    let unit = screen.h / 1080.0;
+    let [search_h, pinned_h, recent_h, all_h, foot_h] = start_menu_parts(sm, pins(desk));
     let panel = start_menu_rect(screen, bar_h, sm, pins(desk));
-    let radius = if on {
-        (f32::from(sm.corner_radius) * 0.55).min(16.0)
-    } else {
-        5.0
-    };
+    let radius = if on { (f32::from(sm.corner_radius) * unit).min(16.0) } else { 8.0 * unit };
     if on {
         let darkness = f32::from(sm.opacity) / 100.0;
         let film = start_glass(&sm.style).map_or((PURE_BLACK, darkness), |g| g.film(darkness));
@@ -527,92 +548,89 @@ fn start_menu(c: &mut Canvas, screen: Rect, bar_h: f32, sm: &StartMenuSettings, 
         c.border(panel, LINE_LIT, 1.0, radius);
     }
 
-    let x = panel.x + pad;
-    let inner = panel.w - 2.0 * pad;
-    let mut y = panel.y + pad;
-    if !hide_search {
-        let field = Rect::new(x, y, inner, 6.0 * unit);
-        c.fill_rgba(field, WHITE, 0.14, field.h / 2.0);
-        c.border(field, FAINT, 1.0, field.h / 2.0);
-        c.label(
-            "Search",
-            Rect::new(x + 3.0 * unit, y, inner - 6.0 * unit, field.h),
-            7.0,
-            TEXT2,
-            false,
-            false,
-        );
-        y += search_h;
+    let wide = start_menu_wide(sm);
+    let at = |x: f32, y: f32, w: f32, h: f32| Rect::new(panel.x + x * unit, panel.y + y * unit, w * unit, h * unit);
+    let (title, text, small) = (13.5 * unit, 12.0 * unit, 11.5 * unit);
+    if search_h > 50.0 {
+        let field = at(30.0, 14.0, wide - 58.0, 32.0);
+        c.fill_rgba(field, WHITE, 0.10, field.h / 2.0);
+        c.symbol('\u{E721}', at(42.0, 14.0, 26.0, 32.0), 15.0 * unit, TEXT2);
+        line(c, "Search for apps, settings, and documents", at(75.0, 14.0, wide - 150.0, 32.0), text * 1.08, TEXT2);
     }
-    let title = |c: &mut Canvas, text: &str, y: f32| {
-        c.label(text, Rect::new(x, y, inner, 4.5 * unit), 7.0, TEXT, true, false);
-    };
-    let columns = if share < 0.45 { 6 } else { 8 };
-    let cell = inner / columns as f32;
-    let icon = 5.4 * unit;
+    let mut y = search_h;
+
     if pinned_h > 0.0 {
-        title(c, "Pinned", y);
-    }
-    let lines = if pinned_h > 20.0 * unit { 2 } else { 1 };
-    for index in 0..(columns * lines).min(pins(desk)) {
-        let column = index % columns;
-        let place = Rect::new(
-            x + column as f32 * cell + (cell - icon) / 2.0,
-            y + 6.0 * unit + (index / columns) as f32 * 8.0 * unit,
-            icon,
-            icon,
-        );
-        let pin = desk.pins.as_ref().and_then(|pins| pins.get(index));
-        picture(c, place, pin.and_then(|pin| pin.icon.as_ref()), index * 3 + 1);
-    }
-    y += pinned_h;
-    if !hide_rec {
-        title(c, "Recommended", y);
-        for index in 0..if rec_h > 20.0 * unit { 4 } else { 2 } {
-            let (left, y) = (x + (index % 2) as f32 * inner / 2.0, y + (index / 2) as f32 * 7.0 * unit);
-            let icon = Rect::new(left, y + 6.0 * unit, 4.8 * unit, 4.8 * unit);
-            let text = Rect::new(left + 6.4 * unit, y + 5.6 * unit, inner / 2.0 - 8.0 * unit, 5.6 * unit);
-            entry(c, icon, text, desk.recent.get(index), desk.recent.is_empty());
-        }
-        y += rec_h;
-    }
-    if !hide_all {
-        title(c, "All", y);
-        let floor = panel.bottom() - foot_h - pad * 0.4;
-        let lines = (((floor - y - 5.0 * unit) / (13.0 * unit)) as usize).clamp(1, 3);
-        let tile = inner / 4.0;
-        let (tile_h, small) = (11.6 * unit, 4.2 * unit);
-        for index in 0..4 * lines {
-            let place = Rect::new(
-                x + (index % 4) as f32 * tile + 0.6 * unit,
-                y + 6.0 * unit + (index / 4) as f32 * 13.0 * unit,
-                tile - 1.2 * unit,
-                tile_h,
-            );
-            c.fill_rgba(place, if on { SURFACE_ACTIVE } else { SURFACE_HI }, if on { 0.75 } else { 1.0 }, 1.6 * unit);
-            let (cx, cy) = (place.x + place.w / 2.0, place.y + place.h / 2.0);
-            for dot in 0..4 {
-                let spot = Rect::new(
-                    cx + if dot % 2 == 0 { -small - 0.5 * unit } else { 0.5 * unit },
-                    cy + if dot / 2 == 0 { -small - 0.5 * unit } else { 0.5 * unit },
-                    small,
-                    small,
-                );
-                let app = (!desk.apps.is_empty()).then(|| &desk.apps[(index * 4 + dot) % desk.apps.len()]);
-                picture(c, spot, app.and_then(|app| app.icon.as_ref()), index + dot);
+        c.label("Pinned", at(SIDE, y + 6.0, 200.0, 24.0), title, TEXT, true, false);
+        let columns = pin_columns(sm);
+        let step = (wide - 60.0) / columns as f32;
+        let lines = if pinned_h > 200.0 { 2 } else { 1 };
+        for index in 0..(columns * lines).min(pins(desk)) {
+            let (x, y) = (30.0 + (index % columns) as f32 * step, y + 44.0 + (index / columns) as f32 * 84.0);
+            let pin = desk.pins.as_ref().and_then(|pins| pins.get(index));
+            picture(c, at(x + (step - 32.0) / 2.0, y, 32.0, 32.0), pin.and_then(|pin| pin.icon.as_ref()), index * 3 + 1);
+            if let Some(pin) = pin {
+                let shown = Rect { w: (step - 8.0) * unit, ..at(x + 4.0, y + 38.0, step, 18.0) };
+                let width = c.text_width(&pin.name, small, false).min(shown.w);
+                line(c, &pin.name, Rect::new(shown.x + (shown.w - width) / 2.0, shown.y, width + 1.0, shown.h), small, TEXT);
             }
         }
+        y += pinned_h;
     }
-    if !hide_foot {
-        let base = panel.bottom() - foot_h - pad * 0.4;
-        c.line(x, base, x + inner, base, FAINT, 1.0);
-        c.dot(x + 2.6 * unit, base + foot_h * 0.55, 2.4 * unit, TEXT2);
-        c.fill(
-            Rect::new(x + 6.6 * unit, base + foot_h * 0.55 - 0.8 * unit, inner * 0.22, 1.6 * unit),
-            TEXT2,
-            1.0,
-        );
-        c.dot(x + inner - 2.6 * unit, base + foot_h * 0.55, 1.8 * unit, TEXT);
+
+    if recent_h > 0.0 {
+        c.label("Recommended", at(SIDE, y + 6.0, 300.0, 24.0), title, TEXT, true, false);
+        c.label("Show all", at(wide - 130.0, y + 6.0, 90.0, 24.0), text, TEXT, false, false);
+        c.symbol('\u{E76C}', at(wide - 74.0, y + 6.0, 20.0, 24.0), 9.0 * unit, TEXT);
+        let columns = if wide < 700.0 { 2 } else { 3 };
+        let step = (wide - 60.0) / columns as f32;
+        for index in 0..columns * 2 {
+            let (x, y) = (SIDE + (index % columns) as f32 * step, y + 53.0 + (index / columns) as f32 * 56.0);
+            let icon = at(x + 1.0, y + 2.0, 32.0, 32.0);
+            let room = step - 62.0;
+            if let Some(named) = desk.recent.get(index) {
+                picture(c, icon, named.icon.as_ref(), 0);
+                line(c, &named.name, at(x + 45.0, y + 1.0, room, 17.0), text, TEXT);
+                line(c, &named.note, at(x + 45.0, y + 18.0, room, 17.0), small, TEXT2);
+            } else if desk.recent.is_empty() {
+                c.fill(icon, TEXT2, 4.0 * unit);
+                c.fill(at(x + 45.0, y + 6.0, room * 0.6, 7.0), TEXT, 2.0 * unit);
+                c.fill(at(x + 45.0, y + 22.0, room * 0.4, 6.0), FAINT, 2.0 * unit);
+            }
+        }
+        y += recent_h;
+    }
+
+    if all_h > 0.0 {
+        c.label("All", at(SIDE, y + 6.0, 200.0, 24.0), title, TEXT, true, false);
+        c.label("View: Category", at(wide - 172.0, y + 6.0, 130.0, 24.0), text, TEXT, false, false);
+        c.symbol('\u{E70D}', at(wide - 76.0, y + 6.0, 20.0, 24.0), 9.0 * unit, TEXT);
+        c.clip(at(0.0, y, wide, all_h));
+        let columns = ((wide - 99.0) / TILE_STEP).round().max(1.0) as usize;
+        let step = (wide - 99.0) / columns as f32;
+        let count = if desk.groups.is_empty() { EXAMPLE_GROUPS.len() } else { desk.groups.len() };
+        for index in 0..count {
+            let (x, y) = (64.0 + (index % columns) as f32 * step, y + 44.0 + (index / columns) as f32 * 204.0);
+            let group = desk.groups.get(index);
+            group_tile(c, at(x, y, 154.0, 154.0), unit, group.map(|group| &group.apps[..]), index);
+            let name = group.map_or(EXAMPLE_GROUPS[index % 8], |group| group.name);
+            c.label(name, at(x - 14.0, y + 163.0, 182.0, 24.0), text, TEXT, false, true);
+        }
+        c.unclip();
+    }
+
+    if foot_h > 50.0 {
+        let top = panel.h / unit - foot_h;
+        let middle = top + 40.0;
+        c.dot(panel.x + 79.0 * unit, panel.y + middle * unit, 16.0 * unit, 0xE6E6E6);
+        c.symbol('\u{E77B}', at(63.0, middle - 16.0, 32.0, 32.0), 16.0 * unit, 0x707070);
+        if desk.user.is_empty() {
+            c.fill(at(107.0, middle - 4.0, 110.0, 8.0), TEXT2, 2.0 * unit);
+        } else {
+            line(c, &desk.user, at(107.0, middle - 12.0, 260.0, 24.0), text, TEXT);
+        }
+        for (index, sign) in ['\u{E8B7}', '\u{E713}', '\u{E7E8}'].into_iter().enumerate() {
+            c.symbol(sign, at(wide - 165.0 + index as f32 * 40.0, middle - 16.0, 32.0, 32.0), 16.0 * unit, TEXT);
+        }
     }
 }
 

@@ -1575,12 +1575,50 @@ fn percent_encode_query(s: &str) -> String {
     out
 }
 
+/// The town, or the region or country when the town is not known.
+fn place_name(geo: &Json) -> String {
+    let known = |name: &str| geo.str_field(name).map(str::trim).filter(|name| !name.is_empty()).map(str::to_string);
+    known("city")
+        .or_else(|| http_get_json("ipwho.is", "/").ok()?.str_field("city").map(str::to_string).filter(|name| !name.is_empty()))
+        .or_else(|| known("region"))
+        .or_else(|| known("country"))
+        .unwrap_or_else(|| "Local".into())
+}
+
+/// The weather now in each of `towns`, for the pictures in the app; "auto" is where this PC is.
+pub fn weather_now(towns: &[String]) -> HashMap<String, WeatherData> {
+    const FRESH: u64 = 1800;
+    const AGAIN: u64 = 120;
+    static KEPT: Mutex<Option<(NetFeedShared, HashMap<String, u64>)>> = Mutex::new(None);
+    let mut kept = KEPT.lock().unwrap_or_else(|lost| lost.into_inner());
+    let (state, asked) = kept.get_or_insert_with(Default::default);
+    let mine = std::mem::take(&mut state.weather);
+    load_net_cache(state);
+    for (town, data) in mine {
+        if state.weather.get(&town).is_none_or(|other| other.city == "Local" || other.fetched_epoch_s < data.fetched_epoch_s) {
+            state.weather.insert(town, data);
+        }
+    }
+    let now = unix_now_secs();
+    for town in towns {
+        let old = |data: &WeatherData| data.city == "Local" || now.saturating_sub(data.fetched_epoch_s) > FRESH;
+        let tired = asked.get(town).is_some_and(|at| now.saturating_sub(*at) < AGAIN);
+        if state.weather.get(town).is_none_or(old) && !tired {
+            asked.insert(town.clone(), now);
+            if let Ok(data) = fetch_open_meteo_weather(town) {
+                state.weather.insert(town.clone(), data);
+            }
+        }
+    }
+    state.weather.clone()
+}
+
 fn fetch_open_meteo_weather(city_param: &str) -> Result<WeatherData> {
     let (lat, lon, resolved_city) = if city_param.trim().eq_ignore_ascii_case("auto") || city_param.trim().is_empty() {
         if let Ok(geo) = http_get_json("get.geojs.io", "/v1/ip/geo.json") {
             let lat = geo.str_field("latitude").and_then(|s| s.parse::<f64>().ok()).or_else(|| geo.num_field("latitude"));
             let lon = geo.str_field("longitude").and_then(|s| s.parse::<f64>().ok()).or_else(|| geo.num_field("longitude"));
-            let city = geo.str_field("city").unwrap_or("Local").to_string();
+            let city = place_name(&geo);
             match (lat, lon) {
                 (Some(la), Some(lo)) => (la, lo, city),
                 _ => return Err(Error::new("geo coordinates missing")),

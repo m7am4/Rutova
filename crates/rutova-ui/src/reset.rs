@@ -116,7 +116,7 @@ impl App {
 /// How a widget looks when it is new.
 fn first_look(w: &mut WidgetInstance) {
     if let Some(entry) = find_catalog(&w.kind) {
-        let fresh = WidgetInstance::from_catalog(entry, String::new(), 0, 0);
+        let fresh = rutova_win::widgets::new_widget(entry, String::new(), 0, 0);
         w.surface = fresh.surface;
         w.accent_rgb = fresh.accent_rgb;
         w.text_mode = fresh.text_mode;

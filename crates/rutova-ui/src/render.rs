@@ -76,6 +76,7 @@ pub struct DeskWidget {
     pub still: Arc<Still>,
     pub area: Rect,
     pub picked: bool,
+    pub locked: bool,
     pub hover: Option<DeskSpot>,
 }
 
@@ -511,7 +512,7 @@ fn widget_desk(c: &mut Canvas, area: Rect, v: &View) {
         if v.guides.is_some() {
             continue;
         }
-        if widget.picked || widget.hover.is_some() {
+        if !widget.locked && (widget.picked || widget.hover.is_some()) {
             let grip = desk_corner(screen, place);
             let lit = widget.hover == Some(DeskSpot::Corner);
             let side = if lit { 12.0 } else { 10.0 };
