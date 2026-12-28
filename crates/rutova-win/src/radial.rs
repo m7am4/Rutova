@@ -44,7 +44,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT,
+    GetAsyncKeyState, SendInput, TrackMouseEvent, INPUT, INPUT_MOUSE, TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY, VK_DOWN,
+    VK_ESCAPE, VK_LBUTTON, VK_LEFT, VK_RBUTTON, VK_RETURN, VK_RIGHT,
     VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -929,6 +930,8 @@ pub struct RadialOverlay {
     trigger_scale: f32,
     trigger_dib: Option<LayeredDib>,
     wheel_dib: Option<LayeredDib>,
+    /// The window that kept the keyboard while the wheel is open:
+    front: Option<isize>,
     canvas: PremulCanvas,
     icons: IconCache,
     settings: RadialSettings,
@@ -959,6 +962,7 @@ impl RadialOverlay {
             trigger_scale: 1.0,
             trigger_dib: None,
             wheel_dib: None,
+            front: None,
             canvas: PremulCanvas::new(),
             icons: IconCache::new(),
             settings: RadialSettings::default(),
@@ -1334,8 +1338,30 @@ impl RadialOverlay {
         self.render_wheel_frame(0.0);
         unsafe {
             let _ = ShowWindow(self.wheel_hwnd, SW_SHOW);
+            // Windows gives the keyboard only to the program that had the last input.
+            let nothing = INPUT { r#type: INPUT_MOUSE, ..Default::default() };
+            SendInput(&[nothing], std::mem::size_of::<INPUT>() as i32);
             let _ = SetForegroundWindow(self.wheel_hwnd);
+            let front = GetForegroundWindow();
+            self.front = (front != self.wheel_hwnd).then_some(front.0 as isize);
         }
+    }
+
+    /// Without the keyboard the wheel hears no Esc and no click beside it, so it looks for them.
+    fn left_alone(&mut self) -> bool {
+        let Some(front) = self.front else { return false };
+        let (now, mut at, mut place) = (unsafe { GetForegroundWindow() }, POINT::default(), RECT::default());
+        if now == self.wheel_hwnd {
+            self.front = None;
+            return false;
+        }
+        let pressed = |key: VIRTUAL_KEY| unsafe { GetAsyncKeyState(i32::from(key.0)) } < 0;
+        let outside = unsafe {
+            GetCursorPos(&mut at).is_ok()
+                && GetWindowRect(self.wheel_hwnd, &mut place).is_ok()
+                && !(at.x >= place.left && at.x < place.right && at.y >= place.top && at.y < place.bottom)
+        };
+        now.0 as isize != front || pressed(VK_ESCAPE) || (outside && (pressed(VK_LBUTTON) || pressed(VK_RBUTTON)))
     }
 
     pub fn begin_close(&mut self) {
@@ -1356,6 +1382,7 @@ impl RadialOverlay {
 
     pub fn hide_wheel(&mut self) {
         self.sim = None;
+        self.front = None;
         if !self.wheel_hwnd.0.is_null() {
             unsafe {
                 let _ = ShowWindow(self.wheel_hwnd, SW_HIDE);
@@ -1366,10 +1393,15 @@ impl RadialOverlay {
     }
 
     pub fn is_animating(&self) -> bool {
-        self.next_frame_deadline().is_some()
+        self.next_picture().is_some()
     }
 
     pub fn next_frame_deadline(&self) -> Option<Instant> {
+        let look = self.front.and(self.sim.as_ref()).map(|sim| sim.last_draw + Duration::from_millis(40));
+        self.next_picture().or(look)
+    }
+
+    fn next_picture(&self) -> Option<Instant> {
         let sim = self.sim.as_ref()?;
         if !sim.settled || sim.closing || sim.ripple.is_some() {
             return Some(sim.last_draw + adaptive_frame_interval(&self.settings));
@@ -1428,7 +1460,7 @@ impl RadialOverlay {
             .unwrap_or_default();
 
         let mut launch_idx: Option<usize> = None;
-        let mut close_now = false;
+        let mut close_now = self.left_alone() && self.sim.as_ref().is_some_and(|sim| !sim.closing);
         let mut mouse_moved = false;
 
         for ev in events {
