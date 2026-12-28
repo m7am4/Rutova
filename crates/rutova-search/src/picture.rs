@@ -182,7 +182,11 @@ pub fn save(args: &[String]) -> Result<()> {
                 state.record(key, true, now - 700);
             }
         }
-        _ => {}
+        other => {
+            if let Some(text) = other.strip_prefix("type:") {
+                write(&mut state, text);
+            }
+        }
     }
     let mut open = |id: &str| {
         state.go(Go::Open(id.into()), now, &clock);

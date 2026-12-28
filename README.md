@@ -100,6 +100,8 @@ The installer isn't signed, so Windows may show a warning before it opens.
 | --- | --- |
 | `Windows` | Open the search bar. Hold it for Start |
 | `Alt` + `Space` | Open the search bar too |
+| `/` in the search bar | Look for folders only, like `/games` |
+| `!` in the search bar | Search the web only, like `!games` |
 | `Ctrl` + `Alt` + `Space` | Open the app wheel |
 | `Ctrl` + `Alt` + `P` | Pause or play the wallpaper |
 | `Ctrl` + `Alt` + `M` | Mute or unmute |

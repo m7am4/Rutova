@@ -212,6 +212,10 @@ pub enum Layer {
     Form(Form),
 }
 
+/// Typed first, these look only for folders or only on the web.
+const FOLDER_SIGN: char = '/';
+const WEB_SIGN: char = '!';
+
 #[derive(Default)]
 pub struct State {
     pub items: Vec<Item>,
@@ -360,6 +364,12 @@ impl State {
                     self.rows.extend(list.into_iter().map(Row::Item));
                 }
             }
+        } else if text.starts_with(WEB_SIGN) {
+            self.answer = None;
+            if let Some(address) = web_address(self.web_words()) {
+                self.rows.push(Row::Address(address));
+            }
+            self.rows.push(Row::Web);
         } else {
             let text = text.to_string();
             self.answer = answer(&text, clock).or_else(|| self.online_answer(&text));
@@ -382,6 +392,12 @@ impl State {
             }
         }
         self.picked = self.first();
+    }
+
+    /// What to look for on the web, without the sign in front.
+    pub fn web_words(&self) -> &str {
+        let text = self.line.text().trim();
+        text.strip_prefix(WEB_SIGN).unwrap_or(text).trim_start()
     }
 
     fn first(&self) -> usize {
@@ -481,7 +497,8 @@ impl State {
         Some(match self.row()? {
             Row::Answer => Go::Copy(self.answer.as_ref().map(|a| a.copy.clone()).filter(|copy| !copy.is_empty())?),
             Row::Address(address) => Go::Address(address.clone()),
-            Row::Web => Go::Address(web_search(&self.settings.engine, self.line.text())),
+            Row::Web if self.web_words().is_empty() => return None,
+            Row::Web => Go::Address(web_search(&self.settings.engine, self.web_words())),
             Row::Item(index) => Go::Open(self.items.get(*index)?.id.clone()),
             Row::Clip(id) => Go::PasteClip { id: *id, plain: false },
             Row::New if self.page == Page::Links => Go::Open("new:link".into()),
@@ -710,7 +727,7 @@ impl State {
             Act::Copy => match (self.row().cloned(), &self.answer) {
                 (Some(Row::Answer), Some(a)) => Effect::Run(Go::Copy(format!("{} = {}", a.question, a.answer))),
                 (Some(Row::Address(address)), _) => Effect::Run(Go::Copy(address)),
-                _ => Effect::Run(Go::Copy(web_search(&self.settings.engine, self.line.text()))),
+                _ => Effect::Run(Go::Copy(web_search(&self.settings.engine, self.web_words()))),
             },
             Act::Admin => self.run(Go::Admin(id), now, clock),
             Act::Folder => Effect::Run(Go::Folder(id)),
@@ -909,6 +926,13 @@ impl State {
 
     /// Call after the focused text has changed.
     pub fn edited(&mut self, now: i64, clock: &dyn Clock) -> Effect {
+        if self.page == Page::Root && self.layer.is_none() {
+            if let Some(name) = self.line.text().strip_prefix(FOLDER_SIGN).map(|name| name.trim_start().to_string()) {
+                let _ = self.visit(Page::Files, now, clock);
+                self.filter = FileKind::EVERY.iter().position(|kind| *kind == FileKind::Folders).unwrap_or(0);
+                self.line.set(&name);
+            }
+        }
         match &mut self.layer {
             None => {
                 self.note = None;
@@ -1437,6 +1461,35 @@ pub mod tests {
             press(&mut state, Key::Enter),
             Effect::Run(Go::Address("https://www.google.com/search?q=qqqq%20zz".into()))
         );
+    }
+
+    #[test]
+    fn a_slash_looks_for_folders_and_an_exclamation_mark_on_the_web() {
+        let mut state = ready();
+        state.settings.files = "mine".into();
+        write(&mut state, "/games");
+        assert_eq!((state.page, state.line.text()), (Page::Files, "games"));
+        assert_eq!(state.files_wanted(), Some(("games".into(), FileKind::Folders)));
+
+        let mut state = ready();
+        state.type_text("/", 0, &Fixed);
+        state.type_text("ga", 0, &Fixed);
+        assert_eq!(state.files_wanted(), Some(("ga".into(), FileKind::Folders)));
+        press(&mut state, Key::Esc);
+        press(&mut state, Key::Esc);
+        assert_eq!((state.page, state.filter), (Page::Root, 0));
+
+        write(&mut state, "!");
+        assert_eq!(state.rows, [Row::Web]);
+        assert_eq!(press(&mut state, Key::Enter), Effect::None);
+        write(&mut state, "! calculator");
+        assert_eq!(state.rows, [Row::Web]);
+        assert_eq!(
+            press(&mut state, Key::Enter),
+            Effect::Run(Go::Address("https://www.google.com/search?q=calculator".into()))
+        );
+        write(&mut state, "5/2");
+        assert_eq!(state.page, Page::Root);
     }
 
     #[test]

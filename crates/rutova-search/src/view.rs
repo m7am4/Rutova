@@ -663,7 +663,8 @@ impl View {
             Row::AskFiles => {
                 (format!("Search files for \u{201c}{}\u{201d}", state.line.text().trim()), "Files", '\u{E8B7}')
             }
-            _ => (format!("Search the web for \u{201c}{}\u{201d}", state.line.text().trim()), "Web", '\u{E721}'),
+            _ if state.web_words().is_empty() => ("Search the web".to_string(), "Web", '\u{E721}'),
+            _ => (format!("Search the web for \u{201c}{}\u{201d}", state.web_words()), "Web", '\u{E721}'),
         };
         let still = match row {
             Row::Item(at) => self.icons.get(&state.items[*at].id),
