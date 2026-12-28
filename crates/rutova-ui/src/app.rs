@@ -1213,6 +1213,7 @@ impl App {
         }
         self.enabled();
         self.initialized = true;
+        self.timer(TIMER_REST, Some(REST_AFTER_MS));
         self.sync_update_badge();
         self.show_own_folders();
         self.spawn_update_check(false);
@@ -3224,13 +3225,16 @@ impl App {
     fn rest(&mut self) {
         if self.minimized || self.resting || unsafe { GetForegroundWindow() } == self.window {
             self.timer(TIMER_REST, None);
-        } else if self.busy || self.looking || self.waking {
-            // Looks again at the next tick.
+        } else if self.busy || self.looking || self.waking || !self.initialized {
+            self.timer(TIMER_REST, Some(PEEK_MS));
         } else if self.is_covered() {
             self.timer(TIMER_REST, None);
             self.let_go(matches!(self.page, PAGE_DESKTOP | layout::PAGE_WIDGETS));
             self.resting = true;
-        } else if !self.lighter {
+        } else if self.lighter {
+            self.timer(TIMER_REST, Some(REST_AFTER_MS));
+        } else {
+            self.timer(TIMER_REST, Some(REST_AFTER_MS));
             self.lighter = true;
             self.canvas.release_render_target();
             rutova_win::process::give_back_memory();
@@ -6514,7 +6518,7 @@ impl App {
                     if self.recording_radial_trigger {
                         self.stop_radial_recording(true);
                     }
-                    if self.initialized && !self.minimized {
+                    if !self.minimized {
                         self.timer(TIMER_REST, Some(REST_AFTER_MS));
                     }
                 } else if self.initialized {
