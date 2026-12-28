@@ -1527,6 +1527,7 @@ struct StartTrackedTarget {
     reapply_pending: bool,
     fitting: bool,
     fitted: f64,
+    refit_waits: bool,
     layout: Option<(*mut c_void, i64)>,
 }
 
@@ -1601,6 +1602,7 @@ impl StartTrackedTarget {
         if !limit.is_null() {
             let _ = do_set_value(self.do_iface, props.fe_max_height, limit);
             com_release(limit);
+            diag_start_log(&format!("Start fits its content: {height:.0}"));
             self.fitted = height;
             self.dims_forced = true;
         }
@@ -1774,6 +1776,7 @@ unsafe fn register_start_target_on_ui_thread(
         cb_tokens: Vec::new(),
         fitting: false,
         fitted: 0.0,
+        refit_waits: false,
         layout: None,
         orig_bg: PropSnapshot::default(),
         orig_border_brush: PropSnapshot::default(),
@@ -2009,19 +2012,50 @@ unsafe fn fits_its_content(props: &StartPropsCopy, target: &StartTrackedTarget) 
     !is_classic && detect_visible_companion_width(props.vth_statics, target.do_iface).is_none()
 }
 
-/// Recommended can grow, and Show all needs the whole height.
+/// Recommended can grow, and Show all needs the whole height. Windows ends Start when sizes
+/// change while it is still laying it out, so the change waits until that is over.
 unsafe fn refit_on_layout(key: usize) {
     if GLOBAL_SHUTDOWN.load(Ordering::Acquire) || crate::is_modifying() {
         return;
     }
-    START_UI_STATE.with(|cell| {
-        let Ok(mut state) = cell.try_borrow_mut() else { return };
-        let Some(props) = state.props.as_ref().map(|props| props.copy_ptrs()) else { return };
-        if let Some(target) = state.targets.get_mut(&key) {
-            let _changing = crate::ModifyingGuard::enter();
-            target.keep_fitted(&props);
+    let wanted = with_target(key, |target, props| {
+        if !target.fitting || target.refit_waits {
+            return false;
         }
+        let height = content_height(props.vth_statics, target.do_iface).unwrap_or(0.0);
+        target.refit_waits = (height - target.fitted).abs() >= 0.5;
+        target.refit_waits
     });
+    if wanted != Some(true) {
+        return;
+    }
+    let later = DispatcherQueueHandler::new(move || {
+        if !GLOBAL_SHUTDOWN.load(Ordering::Acquire) {
+            unsafe {
+                with_target(key, |target, props| {
+                    target.refit_waits = false;
+                    let _changing = crate::ModifyingGuard::enter();
+                    target.keep_fitted(props);
+                });
+            }
+        }
+        Ok(())
+    });
+    let queued = DispatcherQueue::GetForCurrentThread().and_then(|queue| queue.TryEnqueue(&later));
+    if !matches!(queued, Ok(true)) {
+        with_target(key, |target, _| target.refit_waits = false);
+    }
+}
+
+unsafe fn with_target<T>(
+    key: usize,
+    act: impl FnOnce(&mut StartTrackedTarget, &StartPropsCopy) -> T,
+) -> Option<T> {
+    START_UI_STATE.with(|cell| {
+        let mut state = cell.try_borrow_mut().ok()?;
+        let props = state.props.as_ref()?.copy_ptrs();
+        state.targets.get_mut(&key).map(|target| act(target, &props))
+    })
 }
 
 unsafe fn apply_target_on_ui_thread(
