@@ -929,7 +929,7 @@ impl App {
             current_asset: String::new(),
             preview: Json::Null,
             optimization: Json::Null,
-            optimizer_choice: "efficient".into(),
+            optimizer_choice: "balanced".into(),
             outputs: Vec::new(),
             library_view: Vec::new(),
             playlists: Vec::new(),
@@ -1299,7 +1299,7 @@ fn control_specs() -> Vec<(Kind, &'static str, i32)> {
         (Kind::Button, "Each its own", layout::SCREEN_MODE_BASE),
         (Kind::Button, "Same on all", layout::SCREEN_MODE_BASE + 1),
         (Kind::Button, "One across all", layout::SCREEN_MODE_BASE + 2),
-        (Kind::Button, "[x] Enhance small photos", layout::PHOTO_ENHANCE),
+        (Kind::Button, "[x] Enhance picture", layout::PHOTO_ENHANCE),
         (Kind::Button, "Native", FPS_CAP_NATIVE),
         (Kind::Button, "30", FPS_CAP_30),
         (Kind::Button, "60", FPS_CAP_60),
@@ -2944,7 +2944,7 @@ impl App {
         let mut value = Json::object();
         value
             .set("schema", 1)
-            .set("defaults_version", 1)
+            .set("defaults_version", 2)
             .set("optimizer_preset", self.optimizer_choice.clone())
             .set("path", self.path.clone())
             .set("output", self.selected_output.clone())
@@ -2996,12 +2996,15 @@ impl App {
             None
         };
         if let Some(ref selection) = selection {
-            let choice = text(selection, "optimizer_preset", "efficient");
+            let mut choice = text(selection, "optimizer_preset", "balanced");
+            if choice == "efficient" && number(selection, "defaults_version") < 2.0 {
+                choice = "balanced".into();
+            }
             self.optimizer_choice = if matches!(choice.as_str(), "efficient" | "quality" | "balanced")
             {
                 choice
             } else {
-                "efficient".into()
+                "balanced".into()
             };
             self.path = text(selection, "path", "");
             self.selected_output = text(selection, "output", "");
@@ -3881,7 +3884,7 @@ impl App {
         }
         let enhance = self.settings.enhance;
         if let Some(widget) = self.control_mut(layout::PHOTO_ENHANCE) {
-            widget.text = format!("[{}] Enhance small photos", if enhance { "x" } else { " " });
+            widget.text = format!("[{}] Enhance picture", if enhance { "x" } else { " " });
         }
         let muted = self.settings.audio.muted;
         let auto_other = self.settings.audio.auto_mute_other_audio;
@@ -9125,8 +9128,10 @@ impl App {
                     if self.library.fresh(entry)
                         && (prepared_rev.is_empty()
                             || text(entry, "revision", "") == prepared_rev)
-                        && (entry_preset == "efficient"
-                            || (entry_preset.is_empty() && number(entry, "fps") <= 30.5))
+                        && (entry_preset == self.optimizer_choice
+                            || (entry_preset.is_empty()
+                                && self.optimizer_choice == "efficient"
+                                && number(entry, "fps") <= 30.5))
                     {
                         (prepared_path, text(entry, "poster", ""))
                     } else {
@@ -10089,7 +10094,7 @@ fn run_job(
                         Path::new(&context.path),
                         mon_w,
                         mon_h,
-                        "efficient",
+                        &context.preset,
                         adapter,
                         mon_hz,
                         &context.fit,
@@ -10139,7 +10144,7 @@ fn run_job(
                                                 media_jobs::make_preview(&copy_path, &poster_path)
                                             {
                                                 preview.set("original_path", context.path.clone());
-                                                preview.set("optimizer_preset", "efficient");
+                                                preview.set("optimizer_preset", context.preset.clone());
                                                 target_path =
                                                     copy_path.to_string_lossy().to_string();
                                                 target_poster =

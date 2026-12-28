@@ -91,7 +91,7 @@ fn face(id: i32) -> Option<Face> {
         SEARCH_ON => (sign::SEARCH, "Search bar", "On", "Off"),
         SEARCH_ONLINE => ('\u{E774}', "Online answers", "Weather, money, shares and translations", "Off"),
         SEARCH_SOUND => ('\u{EA8F}', "Sound", "At the end", "Off"),
-        PHOTO_ENHANCE => ('\u{E790}', "Enhance small photos", "On", "Off"),
+        PHOTO_ENHANCE => ('\u{E790}', "Enhance picture", "On", "Off"),
         260 => (sign::MUTE, "Mute", "On", "Off"),
         263 => (sign::SOUND, "Other sound", "Mutes it", "Off"),
         264 => (sign::FULL, "Full screen", "Mutes it", "Off"),

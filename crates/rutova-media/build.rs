@@ -138,6 +138,55 @@ float4 PS_NV12_SHARP(PSIn input) : SV_TARGET {
     return float4(apply_visual(yuv_to_rgb(y, c)), 1.0);
 }
 
+float noise(float2 pixel) {
+    return frac(52.9829189 * frac(dot(pixel, float2(0.06711056, 0.00583715))));
+}
+
+// Sharpens edges, and smooths the blocks and bands that packing leaves in even areas.
+float4 PS_NV12_ENHANCE(PSIn input) : SV_TARGET {
+    float2 uv;
+    bool inside = map_uv(input.uv, uv);
+    float2 d = max(extra.yz, abs(ddx(uv)) + abs(ddy(uv)));
+    if (!inside) {
+        return float4(0.0, 0.0, 0.0, 1.0);
+    }
+    float2 uv_min = src_rect.xy + 0.5 * extra.yz;
+    float2 uv_max = max(uv_min, src_rect.xy + src_rect.zw - 0.5 * extra.yz);
+    float y = tex_y.SampleLevel(samp, uv, 0).r;
+    float4 near = float4(
+        tex_y.SampleLevel(samp, clamp(uv + float2(d.x, 0.0), uv_min, uv_max), 0).r,
+        tex_y.SampleLevel(samp, clamp(uv - float2(d.x, 0.0), uv_min, uv_max), 0).r,
+        tex_y.SampleLevel(samp, clamp(uv + float2(0.0, d.y), uv_min, uv_max), 0).r,
+        tex_y.SampleLevel(samp, clamp(uv - float2(0.0, d.y), uv_min, uv_max), 0).r);
+    float low = min(y, min(min(near.x, near.y), min(near.z, near.w)));
+    float high = max(y, max(max(near.x, near.y), max(near.z, near.w)));
+    float edge = smoothstep(2.0 / 255.0, 9.0 / 255.0, high - low);
+
+    float room = 0.15 * (high - low);
+    float amount = 1.1 + extra.x * 0.85;
+    float sharp = clamp(y + amount * (y - dot(near, 0.25)), low - room, high + room);
+
+    float n = noise(input.pos.xy);
+    float2 turn;
+    sincos(n * 6.2831853, turn.x, turn.y);
+    float2 a = turn * d * (4.0 + 8.0 * frac(n * 7.0));
+    float2 b = float2(-turn.y, turn.x) * d * (4.0 + 8.0 * frac(n * 13.0));
+    float4 far = float4(
+        tex_y.SampleLevel(samp, clamp(uv + a, uv_min, uv_max), 0).r,
+        tex_y.SampleLevel(samp, clamp(uv - a, uv_min, uv_max), 0).r,
+        tex_y.SampleLevel(samp, clamp(uv + b, uv_min, uv_max), 0).r,
+        tex_y.SampleLevel(samp, clamp(uv - b, uv_min, uv_max), 0).r);
+    float4 apart = abs(far - y);
+    float most = max(max(apart.x, apart.y), max(apart.z, apart.w));
+    float even = 1.0 - smoothstep(2.0 / 255.0, 5.0 / 255.0, most);
+    float smooth = lerp(y, 0.2 * (y + dot(far, 1.0)), even);
+
+    float2 c = tex_uv.SampleLevel(samp, clamp(uv, uv_min, uv_max), 0).rg;
+    float3 rgb = apply_visual(yuv_to_rgb(saturate(lerp(smooth, sharp, edge)), c));
+    float grain = (noise(input.pos.yx + 31.0) - 0.5) / 255.0;
+    return float4(saturate(rgb + grain * (1.0 - edge)), 1.0);
+}
+
 float4 PS_BGRA_FAST(PSIn input) : SV_TARGET {
     float2 uv;
     if (!map_uv(input.uv, uv)) {
@@ -251,11 +300,12 @@ fn format_bytes(name: &str, bytes: &[u8]) -> String {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    let entries: [(&str, PCSTR, PCSTR); 9] = [
+    let entries: [(&str, PCSTR, PCSTR); 10] = [
         ("VS_QUAD", s!("VS_QUAD"), s!("vs_4_0_level_9_1")),
         ("PS_NV12_FAST", s!("PS_NV12_FAST"), s!("ps_4_0")),
         ("PS_NV12_VISUAL", s!("PS_NV12_VISUAL"), s!("ps_4_0")),
         ("PS_NV12_SHARP", s!("PS_NV12_SHARP"), s!("ps_4_0")),
+        ("PS_NV12_ENHANCE", s!("PS_NV12_ENHANCE"), s!("ps_4_0")),
         ("PS_NV12_CROSSFADE", s!("PS_NV12_CROSSFADE"), s!("ps_4_0")),
         ("PS_BGRA_FAST", s!("PS_BGRA_FAST"), s!("ps_4_0_level_9_1")),
         ("PS_BGRA_VISUAL", s!("PS_BGRA_VISUAL"), s!("ps_4_0_level_9_3")),

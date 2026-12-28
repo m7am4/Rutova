@@ -183,17 +183,25 @@ pub fn optimizer_target_for_tier(
     } else {
         0.10
     };
-    let mut bitrate =
-        (f64::from(tw) * f64::from(th) * rate * factor).clamp(1_000_000.0, 50_000_000.0) as u32;
-    if source_bitrate >= 1_000_000 {
-        bitrate = bitrate.min(source_bitrate);
-    }
+    let bitrate = copy_bitrate(tw, th, rate, factor, source_bitrate, efficient);
     OptimizerTarget {
         width: tw,
         height: th,
         numerator: n,
         denominator: d,
         bitrate,
+    }
+}
+
+/// A second encoding loses detail, so only the lightest copy is held to the data of its source.
+pub fn copy_bitrate(w: u32, h: u32, rate: f64, factor: f64, source: u32, lightest: bool) -> u32 {
+    let wanted = (f64::from(w) * f64::from(h) * rate * factor).clamp(1_000_000.0, 50_000_000.0) as u32;
+    if source < 1_000_000 {
+        wanted
+    } else if lightest {
+        wanted.min(source)
+    } else {
+        wanted.min(source.saturating_mul(2))
     }
 }
 
@@ -317,4 +325,18 @@ pub fn optimizer_actions(
         && text(proposal, "revision") == text(original, "revision")
         && useful == Some(true);
     actions
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_balanced_copy_keeps_the_frames_and_gets_more_data_than_the_lightest() {
+        let of = |preset| optimizer_target(3840, 2160, 60, 1, 3_400_000, 1920, 1080, 60.0, preset, "fill");
+        let (light, balanced) = (of("efficient"), of("balanced"));
+        assert_eq!((balanced.width, balanced.height, balanced.numerator / balanced.denominator), (1920, 1080, 60));
+        assert_eq!(balanced.bitrate, 6_800_000);
+        assert!(light.numerator / light.denominator == 30 && light.bitrate <= 3_400_000);
+    }
 }

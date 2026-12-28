@@ -1126,6 +1126,7 @@ struct ShaderPipeline {
     ps_nv12_fast: Option<ID3D11PixelShader>,
     ps_nv12_visual: Option<ID3D11PixelShader>,
     ps_nv12_sharp: Option<ID3D11PixelShader>,
+    ps_nv12_enhance: Option<ID3D11PixelShader>,
     ps_nv12_crossfade: Option<ID3D11PixelShader>,
     ps_bgra_fast: Option<ID3D11PixelShader>,
     ps_bgra_visual: Option<ID3D11PixelShader>,
@@ -1266,6 +1267,7 @@ impl ShaderPipeline {
             ps_nv12_fast: None,
             ps_nv12_visual: None,
             ps_nv12_sharp: None,
+            ps_nv12_enhance: None,
             ps_nv12_crossfade: None,
             ps_bgra_fast: None,
             ps_bgra_visual: None,
@@ -1298,10 +1300,13 @@ impl ShaderPipeline {
         sharpness_nonzero: bool,
         neutral: bool,
         crossfade: bool,
+        enhance: bool,
     ) -> Result<ID3D11PixelShader> {
         if is_nv12 {
             let shader = if crossfade {
                 Self::ensure_ps(device, &mut self.ps_nv12_crossfade, shaders::PS_NV12_CROSSFADE)?
+            } else if enhance {
+                Self::ensure_ps(device, &mut self.ps_nv12_enhance, shaders::PS_NV12_ENHANCE)?
             } else if sharpness_nonzero {
                 Self::ensure_ps(device, &mut self.ps_nv12_sharp, shaders::PS_NV12_SHARP)?
             } else if !neutral {
@@ -1538,6 +1543,8 @@ pub struct VideoPresenter {
     pub span_crop: Option<RECT>,
     pub last_format: VideoFormat,
     pub last_visual: VisualSettings,
+    enhance: bool,
+    saving: bool,
     pub rotation_supported: bool,
     pub decoder_array_size: u32,
     pub filter_mask: u32,
@@ -1620,6 +1627,8 @@ impl VideoPresenter {
             span_crop: None,
             last_format: VideoFormat::default(),
             last_visual: VisualSettings::default(),
+            enhance: false,
+            saving: false,
             rotation_supported: true,
             decoder_array_size: 0,
             filter_mask: 0x1F,
@@ -1977,11 +1986,43 @@ impl VideoPresenter {
         (needed_mask & self.domain.vp_filter_mask) == needed_mask
     }
 
+    /// Videos only: photos are made clearer once, when they are read.
+    fn enhancing(&self, format: &VideoFormat) -> bool {
+        self.enhance
+            && !self.saving
+            && self.render_scale_pct == 100
+            && self.fit != "center"
+            && !format.is_bgra
+            && (format.is_sw_nv12 || self.domain.supports_nv12_srv)
+    }
+
+    /// An enhanced video is drawn at the size of the screen, also when it is smaller.
+    fn drawn_source(&self, format: &VideoFormat) -> RECT {
+        if self.enhancing(format) {
+            RECT::default()
+        } else {
+            format.source
+        }
+    }
+
+    /// `saving` leaves the video as it is: on battery and on slower computers.
+    pub fn set_enhance(&mut self, on: bool, saving: bool) {
+        if (self.enhance, self.saving) != (on, saving) {
+            (self.enhance, self.saving) = (on, saving);
+            if self.last_format.width > 0 && self.last_format.height > 0 {
+                self.refresh_geometry();
+            }
+        }
+    }
+
     fn desired_backend(&self, format: &VideoFormat) -> PresentBackend {
         if format.is_sw_nv12 {
             return PresentBackend::Shader;
         }
         if self.transition_active() && (format.is_bgra || self.domain.supports_nv12_srv) {
+            return PresentBackend::Shader;
+        }
+        if self.enhancing(format) {
             return PresentBackend::Shader;
         }
         let can_dcomp = !format.is_bgra
@@ -2013,7 +2054,7 @@ impl VideoPresenter {
             && self.last_format.height > 0
         {
             let (tw, th) = compute_scaled_swapchain_size(
-                self.last_format.source,
+                self.drawn_source(&self.last_format),
                 self.span_crop,
                 self.width,
                 self.height,
@@ -2024,7 +2065,7 @@ impl VideoPresenter {
                 self.max_swap_size.0,
                 self.max_swap_size.1,
             );
-            if tw.abs_diff(self.swap_width) >= 16 || th.abs_diff(self.swap_height) >= 16 {
+            if self.desired_backend(&self.last_format) != self.backend || tw.abs_diff(self.swap_width) >= 16 || th.abs_diff(self.swap_height) >= 16 {
                 self.refresh_geometry();
             }
         }
@@ -2220,7 +2261,7 @@ impl VideoPresenter {
 
     fn prepare_shader(&mut self, format: &VideoFormat) -> Result<()> {
         let (target_w, target_h) = compute_scaled_swapchain_size(
-            format.source,
+            self.drawn_source(format),
             self.span_crop,
             self.width,
             self.height,
@@ -2454,7 +2495,7 @@ impl VideoPresenter {
         match self.backend {
             PresentBackend::Shader => {
                 let (tw, th) = compute_scaled_swapchain_size(
-                    format.source,
+                    self.drawn_source(&format),
                     self.span_crop,
                     self.width,
                     self.height,
@@ -2494,6 +2535,10 @@ impl VideoPresenter {
                 let _ = self.prepare_dcomp(&format);
             }
         }
+    }
+
+    pub fn set_saving(&mut self, saving: bool) {
+        self.set_enhance(self.enhance, saving);
     }
 
     pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
@@ -3038,6 +3083,7 @@ impl VideoPresenter {
         srv1: Option<&ID3D11ShaderResourceView>,
     ) -> Result<ID3D11Query> {
         let params = self.build_shader_params(tex_w, tex_h);
+        let enhancing = self.enhancing(&self.last_format);
         let rtv = self
             .rtv
             .clone()
@@ -3053,6 +3099,7 @@ impl VideoPresenter {
             }
             shader.last_params = Some(params);
         }
+        let enhance = is_nv12 && enhancing;
         let prev_srv = self.transition_prev_srv.clone();
         let v = self.last_visual.values;
         let ps = shader.resolve_ps(
@@ -3061,6 +3108,7 @@ impl VideoPresenter {
             v[4] != 0,
             self.last_visual.neutral(),
             prev_srv.is_some(),
+            enhance,
         )?;
 
         let vp = [D3D11_VIEWPORT {
@@ -4195,6 +4243,12 @@ mod tests {
                 .is_ok());
                 assert!(ShaderPipeline::ensure_ps(
                     &domain.device,
+                    &mut pipe.ps_nv12_enhance,
+                    shaders::PS_NV12_ENHANCE
+                )
+                .is_ok());
+                assert!(ShaderPipeline::ensure_ps(
+                    &domain.device,
                     &mut pipe.ps_nv12_crossfade,
                     shaders::PS_NV12_CROSSFADE
                 )
@@ -4499,7 +4553,7 @@ mod tests {
             context.UpdateSubresource(&pipe.cb, 0, None, (&params as *const super::ShaderParams).cast(), 0, 0);
         }
         let ps = pipe
-            .resolve_ps(&device, true, false, true, false)
+            .resolve_ps(&device, true, false, true, false, false)
             .expect("PS_NV12_FAST");
         let vp = [D3D11_VIEWPORT {
             TopLeftX: 0.0,
@@ -4547,5 +4601,112 @@ mod tests {
         let (b, g, r, a) = (px[0], px[1], px[2], px[3]);
         unsafe { context.Unmap(&read_tex, 0) };
         assert!(r >= 245 && g >= 245 && b >= 245 && a == 255, "RGBA=({r},{g},{b},{a})");
+    }
+}
+
+#[cfg(test)]
+mod enhance_tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+
+    /// Draws one NV12 picture in a window that is never shown, and reads back what was drawn.
+    fn draw(nv12: &[u8], from: (u32, u32), to: (u32, u32), enhance: bool, bt601_full: bool) -> Option<(Vec<u8>, u32, u32)> {
+        let factory: windows::Win32::Graphics::Dxgi::IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.ok()?;
+        let adapter = unsafe { factory.EnumAdapters1(0) }.ok()?;
+        let domain = Arc::new(AdapterDomain::new(adapter, ResourceIdentity { id: 1, generation: 1 }).ok()?);
+        let window = unsafe {
+            CreateWindowExW(Default::default(), windows::core::w!("STATIC"), None, WS_POPUP, 0, 0, to.0 as i32, to.1 as i32, None, None, None, None)
+        }
+        .ok()?;
+        let mut presenter = VideoPresenter::new(domain.clone(), window).ok()?;
+        presenter.set_enhance(enhance, false);
+        let mut format = VideoFormat {
+            width: from.0,
+            height: from.1,
+            rate: 30,
+            denominator: 1,
+            is_sw_nv12: true,
+            source: RECT { left: 0, top: 0, right: from.0 as i32, bottom: from.1 as i32 },
+            ..Default::default()
+        };
+        if bt601_full {
+            format.yuv_matrix = MFVideoTransferMatrix_BT601.0 as u32;
+            format.nominal_range = MFNominalRange_0_255.0 as u32;
+        }
+        presenter.prepare(&format, "fill").unwrap();
+        presenter.render_sw_nv12(nv12, from.0, from.1, from.0 as usize).unwrap();
+        let picture: ID3D11Texture2D = presenter.backbuffer.clone().unwrap();
+        let mut description = D3D11_TEXTURE2D_DESC::default();
+        unsafe { picture.GetDesc(&mut description) };
+        let (w, h) = (description.Width, description.Height);
+        description.Usage = D3D11_USAGE_STAGING;
+        description.BindFlags = 0;
+        description.MiscFlags = 0;
+        description.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        let mut copy = None;
+        unsafe { domain.device.CreateTexture2D(&description, None, Some(&mut copy)) }.unwrap();
+        let copy = copy.unwrap();
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+        unsafe {
+            domain.context.CopyResource(&copy, &picture);
+            domain.context.Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).unwrap();
+            for row in 0..h as usize {
+                let start = (mapped.pData as *const u8).add(row * mapped.RowPitch as usize);
+                pixels.extend_from_slice(std::slice::from_raw_parts(start, w as usize * 4));
+            }
+            domain.context.Unmap(&copy, 0);
+        }
+        drop(presenter);
+        unsafe {
+            let _ = DestroyWindow(window);
+        }
+        Some((pixels, w, h))
+    }
+
+    fn grey(w: u32, h: u32, at: impl Fn(u32) -> u8) -> Vec<u8> {
+        let mut nv12: Vec<u8> = (0..w * h).map(|i| at(i % w)).collect();
+        nv12.resize((w * h * 3 / 2) as usize, 128);
+        nv12
+    }
+
+    #[test]
+    fn an_enhanced_video_fills_the_screen_with_sharper_edges_and_no_bands() {
+        let edge = grey(320, 180, |x| [60, 60, 90, 150, 180][(x.clamp(158, 162) - 158) as usize]);
+        let Some((plain, w, h)) = draw(&edge, (320, 180), (640, 360), false, true) else {
+            return;
+        };
+        assert_eq!((w, h), (320, 180));
+        let (clear, w, h) = draw(&edge, (320, 180), (640, 360), true, true).unwrap();
+        assert_eq!((w, h), (640, 360));
+        let steepest = |pixels: &[u8], w: u32| {
+            let row = &pixels[(w * 4 * 50) as usize..(w * 4 * 51) as usize];
+            row.chunks(4).map(|p| i32::from(p[1])).collect::<Vec<_>>().windows(2).map(|p| (p[1] - p[0]).abs()).max().unwrap()
+        };
+        let (same_size, _, _) = draw(&edge, (320, 180), (320, 180), true, true).unwrap();
+        assert!(steepest(&same_size, 320) > steepest(&plain, 320));
+        assert!(clear.chunks(4).all(|p| p[3] == 255));
+
+        let band = grey(320, 180, |x| if x < 160 { 10 } else { 11 });
+        let (even, _, _) = draw(&band, (320, 180), (320, 180), true, true).unwrap();
+        let (left, right): (Vec<_>, Vec<_>) =
+            (0..180usize).map(|y| (even[(y * 320 + 157) * 4 + 1], even[(y * 320 + 162) * 4 + 1])).unzip();
+        assert!(left.contains(&11) && right.contains(&10), "the step is mixed on both sides");
+        assert!(even.chunks(4).all(|p| (9..=12).contains(&p[1])));
+    }
+
+    #[test]
+    #[ignore = "draws the NV12 picture named in RUTOVA_NV12 as WIDTHxHEIGHT"]
+    fn enhance_one_video_picture() {
+        let path = std::env::var("RUTOVA_NV12").unwrap();
+        let size = std::env::var("RUTOVA_NV12_SIZE").unwrap();
+        let (w, h) = size.split_once('x').unwrap();
+        let from = (w.parse().unwrap(), h.parse().unwrap());
+        let nv12 = std::fs::read(&path).unwrap();
+        for enhance in [false, true] {
+            let (pixels, w, h) = draw(&nv12, from, (1920, 1080), enhance, true).unwrap();
+            println!("{enhance} {w}x{h}");
+            std::fs::write(format!("{path}.{enhance}.bgra"), pixels).unwrap();
+        }
     }
 }

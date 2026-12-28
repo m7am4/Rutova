@@ -823,12 +823,10 @@ pub fn optimization_plan(
     } else {
         0.10
     };
-    let mut target_bitrate =
-        ((f64::from(tw) * f64::from(th) * (f64::from(tn) / f64::from(td)) * factor)
-            .clamp(1_000_000.0, 50_000_000.0)) as u32;
-    if source_bitrate >= 1_000_000 {
-        target_bitrate = target_bitrate.min(source_bitrate);
-    }
+    let target_rate = f64::from(tn) / f64::from(td);
+    let target_bitrate = rutova_core::optimizer::copy_bitrate(
+        tw, th, target_rate, factor, source_bitrate, preset == "efficient",
+    );
     plan.set("preset", preset)
         .set("width", f64::from(tw))
         .set("height", f64::from(th))
@@ -1313,5 +1311,22 @@ mod tests {
             effective_source_within_4k_budget(3840, 2176, None),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod copy_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "makes a copy of RUTOVA_VIDEO at RUTOVA_COPY"]
+    fn make_one_copy() {
+        let source = std::env::var("RUTOVA_VIDEO").unwrap();
+        let copy = std::env::var("RUTOVA_COPY").unwrap();
+        let plan = optimization_plan(Path::new(&source), 1920, 1080, "balanced", 0, 60.0, "fill", "", 1).unwrap();
+        let started = std::time::Instant::now();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let made = optimize_copy_with_lock(Path::new(&source), Path::new(&copy), &plan, |_| {}, &stop, false).unwrap();
+        println!("{:?} {made}", started.elapsed());
     }
 }

@@ -2067,6 +2067,7 @@ impl MediaOwner {
             }
         };
         native.visual(&asset.settings.visual);
+        native.set_enhance(asset.settings.enhance, self.adaptive.media_eco_qos);
         native.set_render_scale(
             self.adaptive.render_scale_pct,
             self.adaptive.max_swapchain_size,
@@ -2660,13 +2661,20 @@ impl MediaOwner {
                 } else {
                     self.domains[index].assignment.settings.visual
                 };
+                let mut enhance = if self.domains[index].assignment.path.is_empty() {
+                    common.enhance
+                } else {
+                    self.domains[index].assignment.settings.enhance
+                };
                 for request in &requests {
                     if request.output == presenter.output.identity {
                         visual = request.settings.visual;
+                        enhance = request.settings.enhance;
                     }
                 }
                 if let Some(native) = presenter.native.as_mut() {
                     native.visual(&visual);
+                    native.set_enhance(enhance, self.adaptive.media_eco_qos);
                 }
                 if is_settled_image {
                     reblit_presenters.push(p_idx);
@@ -2855,7 +2863,8 @@ impl MediaOwner {
             }
         }
         let scale_changed = next.render_scale_pct != self.adaptive.render_scale_pct
-            || next.max_swapchain_size != self.adaptive.max_swapchain_size;
+            || next.max_swapchain_size != self.adaptive.max_swapchain_size
+            || next.media_eco_qos != self.adaptive.media_eco_qos;
         self.adaptive = next;
         if scale_changed {
             let mut reblit = Vec::new();
@@ -2866,6 +2875,7 @@ impl MediaOwner {
                 let domain_idx = presenter.domain;
                 if let Some(native) = presenter.native.as_mut() {
                     let prev_size = (native.swap_width, native.swap_height);
+                    native.set_saving(self.adaptive.media_eco_qos);
                     native.set_render_scale(
                         self.adaptive.render_scale_pct,
                         self.adaptive.max_swapchain_size,
@@ -3109,6 +3119,7 @@ impl MediaOwner {
                     break;
                 };
                 native.visual(&item.req.assignment.settings.visual);
+                native.set_enhance(item.req.assignment.settings.enhance, self.adaptive.media_eco_qos);
                 native.set_render_scale(
                     self.adaptive.render_scale_pct,
                     self.adaptive.max_swapchain_size,
@@ -5365,5 +5376,52 @@ mod photo_tests {
             let _ = DestroyWindow(window);
         }
         let _ = std::fs::remove_file(small);
+    }
+
+    #[test]
+    #[ignore = "plays RUTOVA_VIDEO in a window that is never shown, to measure what it uses"]
+    fn live_video_cost() {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+        let _apartment = MediaApartment::new();
+        let window = unsafe {
+            CreateWindowExW(Default::default(), windows::core::w!("STATIC"), None, WS_POPUP, 0, 0, 1920, 1080, None, None, None, None)
+        }
+        .unwrap();
+        let identity = OutputIdentity { id: 1, incarnation: 1 };
+        let generations = Generations { graphics: 1, media: 1, host: 1, ..Default::default() };
+        let output = Arc::new(OutputRecord::new(identity, generations, 0, Certificate::default()));
+        let adapter = std::env::var("RUTOVA_ADAPTER").ok().and_then(|id| id.parse().ok()).unwrap_or(0);
+        let mut asset = wallpaper(&std::env::var("RUTOVA_VIDEO").unwrap(), "fill", std::env::var("RUTOVA_ENHANCE").as_deref() == Ok("1"));
+        asset.kind = "video".into();
+        let binding = Binding { window, output, fit: "fill".into(), expected_adapter: adapter, assignment: asset.clone(), effective_rate: 1000 };
+        let mut session = VideoSession::new(window, asset.clone(), vec![binding]).unwrap();
+        let seconds = std::env::var("RUTOVA_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(14);
+        std::thread::sleep(std::time::Duration::from_secs(seconds));
+        assert_eq!(session.error(), "");
+        let state = |session: &VideoSession| {
+            std::thread::sleep(std::time::Duration::from_millis(900));
+            assert_eq!(session.error(), "");
+            let shot = session.snapshot(true).to_string();
+            let backend = shot.split("\"present_backend\":\"").nth(1).unwrap().split('"').next().unwrap().to_string();
+            let presents = shot.split("\"presents\":").nth(1).unwrap().split([',', '}']).next().unwrap().parse::<u64>().unwrap();
+            (backend, presents)
+        };
+        let mut before = 0;
+        for (on, eco, drawn) in [(true, false, true), (false, false, false), (true, false, true), (true, true, false), (true, false, true)] {
+            asset.settings.enhance = on;
+            session.settings(&asset.settings, 1000);
+            session.output_settings(identity, &asset.settings, 1000);
+            session.set_adaptive_directive(AdaptiveDirective { media_eco_qos: eco, ..Default::default() });
+            let (backend, presents) = state(&session);
+            println!("on {on} saving {eco}: {backend}, {} pictures", presents - before);
+            assert_eq!(backend == "d3d11-shader", drawn);
+            assert!(presents > before + 5);
+            before = presents;
+        }
+        println!("{}", session.snapshot(true));
+        session.stop();
+        unsafe {
+            let _ = DestroyWindow(window);
+        }
     }
 }

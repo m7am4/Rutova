@@ -92,7 +92,7 @@ The installer isn't signed, so Windows may show a warning before it opens.
   </tr>
 </table>
 
-**Wallpaper:** play videos, GIFs and pictures. Press **Adjust** to change the fit, speed, colours and sound. Photos smaller than your screen are made larger and clearer by themselves. With more than one screen, click a screen to give it its own wallpaper, use the same one on all, or spread one across them.
+**Wallpaper:** play videos, GIFs and pictures. Press **Adjust** to change the fit, speed, colours and sound. Photos and videos are made clearer by themselves, and small ones are made larger. With more than one screen, click a screen to give it its own wallpaper, use the same one on all, or spread one across them.
 
 ## Shortcuts
 
