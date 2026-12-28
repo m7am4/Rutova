@@ -43,10 +43,10 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, GetWindow, GetWindowRect,
-    RegisterClassExW, SetWindowPos, ShowWindow, UpdateLayeredWindow, GW_HWNDPREV, HWND_TOPMOST,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    RegisterClassExW, SetWindowPos, ShowWindow, UpdateLayeredWindow, GWL_EXSTYLE, GW_HWNDPREV, HWND_TOPMOST,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA, WM_NCHITTEST,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_LAYOUTRTL, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows_numerics::{Matrix3x2, Vector2};
@@ -891,8 +891,17 @@ impl TaskbarHudController {
             };
             let hud_h_dip = (bar_h_dip - pad_top_dip - pad_bottom_dip).max(24.0);
 
+            let mirrored = tray_is_on_left(bar.hwnd, &bar.rect);
+            let live = match_live_bar_bounds(&ctx.bar_bounds, key, bar_w_dip);
+            let flipped = live
+                .filter(|_| mirrored)
+                .map(|b| HudTaskbarContext {
+                    bar_bounds: vec![from_the_tray_side(b)],
+                    ..ctx.clone()
+                });
+            let place_ctx = flipped.as_ref().unwrap_or(ctx);
             let tray_left_win32_dip = if left_aligned {
-                read_tray_notify_left_dip(bar.hwnd, bar.rect.left, scale)
+                read_tray_notify_left_dip(bar.hwnd, &bar.rect, mirrored, scale)
             } else {
                 None
             };
@@ -901,7 +910,7 @@ impl TaskbarHudController {
                 bar.is_primary,
                 bar_w_dip,
                 active_style,
-                ctx,
+                place_ctx,
                 settings.avoid_widgets,
                 left_aligned,
                 search_mode,
@@ -922,7 +931,12 @@ impl TaskbarHudController {
                 }
                 continue;
             };
-            let hud_x_px = bar.rect.left + (placement.x_dip * scale).round() as i32;
+            let x_dip = if mirrored {
+                bar_w_dip - placement.x_dip - placement.w_dip
+            } else {
+                placement.x_dip
+            };
+            let hud_x_px = bar.rect.left + (x_dip * scale).round() as i32;
             let hud_w_px = (placement.w_dip * scale).round() as i32;
             let hud_y_px = bar.rect.top + (pad_top_dip * scale).round() as i32;
             let hud_h_px = (hud_h_dip * scale).round().max(24.0) as i32;
@@ -1197,14 +1211,43 @@ fn match_live_bar_bounds(
         .min_by(|a, b| a.content_left_dip.total_cmp(&b.content_left_dip))
 }
 
-fn read_tray_notify_left_dip(bar_hwnd: HWND, bar_left_px: i32, scale: f32) -> Option<f32> {
+/// Right-to-left Windows puts the clock and tray icons on the left.
+fn tray_is_on_left(bar_hwnd: HWND, bar: &RECT) -> bool {
+    if unsafe { GetWindowLongPtrW(bar_hwnd, GWL_EXSTYLE) } as u32 & WS_EX_LAYOUTRTL.0 != 0 {
+        return true;
+    }
+    tray_rect(bar_hwnd).is_some_and(|t| {
+        t.right > t.left
+            && t.left + t.right < bar.left + bar.right
+            && t.right - t.left < (bar.right - bar.left) / 2
+    })
+}
+
+/// A mirrored bar is normally measured from its right edge; measure it that way always.
+fn from_the_tray_side(b: &TaskbarLiveBounds) -> TaskbarLiveBounds {
+    let mut out = b.clone();
+    if b.tray_left_dip <= 0.0 && b.content_right_dip > b.content_left_dip {
+        out.content_left_dip = b.bar_width_dip - b.content_right_dip;
+        out.content_right_dip = b.bar_width_dip - b.content_left_dip;
+        out.left_widget_right_dip = 0.0;
+    }
+    out
+}
+
+fn tray_rect(bar_hwnd: HWND) -> Option<RECT> {
     let tray_cls = to_wide("TrayNotifyWnd");
     let tray_hwnd = unsafe { FindWindowExW(Some(bar_hwnd), None, PCWSTR(tray_cls.as_ptr()), None) }
         .ok()
         .filter(|h| !h.0.is_null())?;
     let mut r = RECT::default();
     unsafe { GetWindowRect(tray_hwnd, &mut r) }.ok()?;
-    Some((r.left - bar_left_px) as f32 / scale.max(1.0))
+    Some(r)
+}
+
+fn read_tray_notify_left_dip(bar_hwnd: HWND, bar: &RECT, mirrored: bool, scale: f32) -> Option<f32> {
+    let r = tray_rect(bar_hwnd)?;
+    let px = if mirrored { bar.right - r.right } else { r.left - bar.left };
+    Some(px as f32 / scale.max(1.0))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1733,6 +1776,41 @@ mod tests {
             p.x_dip + p.w_dip
         );
         assert!(p.visible_cell_count >= 2 && p.visible_cell_count < 5);
+    }
+
+    #[test]
+    fn stats_stay_clear_of_a_tray_on_the_left() {
+        let (normal, tight) = fixture_widths();
+        let seen_plain = TaskbarLiveBounds {
+            hwnd: 1,
+            bar_width_dip: 1920.0,
+            content_left_dip: 700.0,
+            content_right_dip: 1230.0,
+            left_widget_right_dip: 240.0,
+            tray_left_dip: 0.0,
+        };
+        let seen_mirrored = TaskbarLiveBounds {
+            content_left_dip: 690.0,
+            content_right_dip: 1220.0,
+            left_widget_right_dip: 0.0,
+            tray_left_dip: 1680.0,
+            ..seen_plain.clone()
+        };
+        for (seen, left_aligned) in [(&seen_plain, false), (&seen_mirrored, false), (&seen_mirrored, true)] {
+            let ctx = HudTaskbarContext {
+                taskbar_enabled: true,
+                effective_style: "clear".into(),
+                bar_bounds: vec![from_the_tray_side(seen)],
+                ..HudTaskbarContext::default()
+            };
+            let p = solve_hud_placement(
+                1, true, 1920.0, "clear", &ctx, false, left_aligned, 0, false, None, &normal, &tight,
+            )
+            .unwrap();
+            let x = 1920.0 - p.x_dip - p.w_dip;
+            assert!(x >= 240.0 && x + p.w_dip <= 1920.0, "stats at {x} cover the tray");
+            assert!(x + p.w_dip <= 700.0 || x >= 1230.0, "stats at {x} cover the apps");
+        }
     }
 
     #[test]

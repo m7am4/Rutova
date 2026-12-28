@@ -45,7 +45,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::System::WinRT::RoGetActivationFactory;
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, GetAncestor, GetWindowThreadProcessId, IsWindowVisible, GA_ROOT,
+    FindWindowExW, FindWindowW, GetAncestor, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, IsWindowVisible, GA_ROOT, GWL_EXSTYLE, WS_EX_LAYOUTRTL,
 };
 
 #[link(name = "oleaut32")]
@@ -201,6 +202,7 @@ struct TapConfigSnapshot {
     margin_y: u32,
     paused_for_fullscreen: bool,
     shutdown: bool,
+    tray_on_left: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -214,6 +216,7 @@ struct TargetApplySig {
     hide_border: bool,
     margin_x: u32,
     margin_y: u32,
+    tray_on_left: bool,
 }
 
 impl TargetApplySig {
@@ -228,6 +231,7 @@ impl TargetApplySig {
             hide_border: cfg.hide_border,
             margin_x: cfg.margin_x,
             margin_y: cfg.margin_y,
+            tray_on_left: cfg.tray_on_left,
         }
     }
 }
@@ -236,6 +240,7 @@ impl TapConfigSnapshot {
     fn from_shared(s: &TapSharedState) -> Self {
         Self {
             seq: s.seq.load(Ordering::Acquire),
+            tray_on_left: tray_is_on_left(),
             enabled: s.enabled.load(Ordering::Acquire) != 0,
             mode: s.mode.load(Ordering::Acquire),
             tint_argb: s.tint_argb.load(Ordering::Acquire),
@@ -4318,10 +4323,14 @@ fn target_kind_is_styled(kind: TargetKind, cfg: &TapConfigSnapshot) -> bool {
         TargetKind::SystemTrayGrid => {
             matches!(cfg.mode, TAP_MODE_ISLANDS | TAP_MODE_SHELF)
         }
-        TargetKind::TrayInnerBg | TargetKind::SearchPillBg => matches!(
-            cfg.mode,
-            TAP_MODE_PILL | TAP_MODE_ISLANDS | TAP_MODE_SHELF | TAP_MODE_PRISM
-        ),
+        TargetKind::TrayInnerBg | TargetKind::SearchPillBg => {
+            matches!(
+                cfg.mode,
+                TAP_MODE_PILL | TAP_MODE_ISLANDS | TAP_MODE_SHELF | TAP_MODE_PRISM
+            ) || (kind == TargetKind::TrayInnerBg
+                && cfg.tray_on_left
+                && cfg.mode == TAP_MODE_CLEAR)
+        }
         TargetKind::TaskButtonBg | TargetKind::TaskbarFrame | TargetKind::RootGrid => false,
     }
 }
@@ -5608,11 +5617,7 @@ unsafe fn apply_target_on_ui_thread(ctx: &TapContext, key: usize, cfg: &TapConfi
                 }
             }
             TargetKind::TrayInnerBg => {
-                let want_clear_inner = active
-                    && matches!(
-                        cfg.mode,
-                        TAP_MODE_PILL | TAP_MODE_ISLANDS | TAP_MODE_SHELF | TAP_MODE_PRISM
-                    );
+                let want_clear_inner = active && target_kind_is_styled(target.kind, cfg);
                 if want_clear_inner {
                     let _ = set_type_matched_brush_dp(
                         target.do_iface,
@@ -6911,6 +6916,31 @@ unsafe extern "system" fn tray_subclass_proc(
     res
 }
 
+/// Right-to-left Windows puts the clock and tray icons on the left.
+fn tray_is_on_left() -> bool {
+    let (bar_cls, tray_cls) = (wide_z("Shell_TrayWnd"), wide_z("TrayNotifyWnd"));
+    unsafe {
+        let Ok(bar) = FindWindowW(PCWSTR(bar_cls.as_ptr()), None) else {
+            return false;
+        };
+        if GetWindowLongPtrW(bar, GWL_EXSTYLE) as u32 & WS_EX_LAYOUTRTL.0 != 0 {
+            return true;
+        }
+        let Ok(tray) = FindWindowExW(Some(bar), None, PCWSTR(tray_cls.as_ptr()), None) else {
+            return false;
+        };
+        let (mut b, mut t) = Default::default();
+        GetWindowRect(bar, &mut b).is_ok()
+            && GetWindowRect(tray, &mut t).is_ok()
+            && tray_sits_left((b.left, b.right), (t.left, t.right))
+    }
+}
+
+fn tray_sits_left(bar: (i32, i32), tray: (i32, i32)) -> bool {
+    tray.1 > tray.0 && bar.1 > bar.0 && tray.0 + tray.1 < bar.0 + bar.1
+        && tray.1 - tray.0 < (bar.1 - bar.0) / 2
+}
+
 fn collect_taskbar_hwnds() -> Vec<HWND> {
     let mut hwnds = Vec::new();
     let primary_cls = wide_z("Shell_TrayWnd");
@@ -7953,6 +7983,18 @@ mod tests {
             classify_brush_class_name("Windows.UI.Xaml.Media.AcrylicBrush"),
             BrushClass::Other
         );
+    }
+
+    #[test]
+    fn a_left_tray_stays_clear_in_the_clear_style() {
+        assert!(!tray_sits_left((0, 1920), (1682, 1920)));
+        assert!(tray_sits_left((0, 1920), (0, 238)));
+        assert!(!tray_sits_left((0, 0), (0, 0)));
+        let mut cfg = TapConfigSnapshot { enabled: true, mode: TAP_MODE_CLEAR, ..Default::default() };
+        assert!(!target_kind_is_styled(TargetKind::TrayInnerBg, &cfg));
+        cfg.tray_on_left = true;
+        assert!(target_kind_is_styled(TargetKind::TrayInnerBg, &cfg));
+        assert!(!target_kind_is_styled(TargetKind::SearchPillBg, &cfg));
     }
 
     #[test]
