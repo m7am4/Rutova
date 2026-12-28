@@ -33,7 +33,7 @@ use crate::{
     insp_get_class_name, is_ui_element, liquid_rim_brush, parse_init_data,
     prismatic_rim_brush, resolve_handle_for_inspectable, ro_get_static, set_boxed_thickness_dp,
     set_brush_dp, set_corner_radius_dp, set_solid_brush_dp, set_type_matched_brush_dp, solid_brush,
-    static_get_dp, ui_is_visible, vth_get_child, vth_get_children_count, vth_get_parent, wide_z,
+    static_get_dp, stop_watching_layout, ui_is_visible, ui_wanted_height, vth_get_child, vth_get_children_count, vth_get_parent, watch_layout, wide_z,
     xaml_reader_load, BstrGuard, HandleGuard, IDependencyObject2Vtbl, IDependencyObjectVtbl,
     IDependencyPropertyChangedCallbackVtbl, IUnknownVtbl, IVisualTreeServiceCallback2Vtbl,
     IVisualTreeServiceVtbl, IXamlDiagnosticsVtbl, MappingViewGuard, ParentChildRelation,
@@ -1525,9 +1525,87 @@ struct StartTrackedTarget {
     dims_forced: bool,
     applied_sig: Option<StartApplySig>,
     reapply_pending: bool,
+    fitting: bool,
+    fitted: f64,
+    layout: Option<(*mut c_void, i64)>,
+}
+
+/// The first visible part inside another one that fits a name or a type. Release it after use.
+unsafe fn find_part(
+    vth_statics: *mut c_void,
+    from: *mut c_void,
+    left: &mut u32,
+    fits: &dyn Fn(*mut c_void) -> bool,
+) -> Option<*mut c_void> {
+    for i in 0..vth_get_children_count(vth_statics, from).min(16) {
+        if *left == 0 {
+            return None;
+        }
+        *left -= 1;
+        let child = vth_get_child(vth_statics, from, i);
+        if child.is_null() {
+            continue;
+        }
+        if ui_is_visible(child) {
+            if fits(child) {
+                return Some(child);
+            }
+            if let Some(found) = find_part(vth_statics, child, left, fits) {
+                com_release(child);
+                return Some(found);
+            }
+        }
+        com_release(child);
+    }
+    None
+}
+
+/// How tall Start has to be: its search and bottom rows, and what its page asks for.
+fn height_for(menu: f64, page: f64, wanted: f64) -> Option<f64> {
+    (page > 0.0 && menu > page && wanted > 0.0).then(|| (menu - page + wanted).ceil())
+}
+
+unsafe fn content_height(vth_statics: *mut c_void, menu: *mut c_void) -> Option<f64> {
+    let page = find_part(vth_statics, menu, &mut 120, &|part| unsafe { fe_get_name(part) == "StartFrame" })?;
+    let sizes = (fe_get_actual_size(menu).1, fe_get_actual_size(page).1);
+    let list = find_part(vth_statics, page, &mut 60, &|part| unsafe { fe_get_name(part) == "AllAppsGrid" });
+    com_release(page);
+    let list = list?;
+    let items = find_part(vth_statics, list, &mut 40, &|part| unsafe {
+        insp_get_class_name(part).ends_with(".ItemsPresenter")
+    });
+    com_release(list);
+    let items = items?;
+    let wanted = ui_wanted_height(items);
+    com_release(items);
+    height_for(sizes.0, sizes.1, wanted)
 }
 
 impl StartTrackedTarget {
+    /// The list takes all the room there is, so Start gets the height of its content as a limit.
+    unsafe fn keep_fitted(&mut self, props: &StartPropsCopy) {
+        if !self.fitting {
+            return;
+        }
+        let Some(height) = content_height(props.vth_statics, self.do_iface) else {
+            if self.fitted > 0.0 {
+                self.fitted = 0.0;
+                self.orig_max_height.restore(self.do_iface, props.fe_max_height, false);
+            }
+            return;
+        };
+        if (height - self.fitted).abs() < 0.5 {
+            return;
+        }
+        let limit = boxed_double(height);
+        if !limit.is_null() {
+            let _ = do_set_value(self.do_iface, props.fe_max_height, limit);
+            com_release(limit);
+            self.fitted = height;
+            self.dims_forced = true;
+        }
+    }
+
     /// As tall as what is in it, standing on the taskbar. The width stays what Windows made it.
     unsafe fn fit_height(&mut self, props: &StartPropsCopy, stands: bool) {
         for (saved, prop) in [
@@ -1538,7 +1616,7 @@ impl StartTrackedTarget {
             (&mut self.orig_horiz_align, props.fe_horiz_align),
             (&mut self.orig_margin, props.fe_margin),
         ] {
-            if self.dims_forced {
+            if self.dims_forced && !(stands && prop == props.fe_max_height) {
                 saved.restore(self.do_iface, prop, false);
             }
         }
@@ -1551,11 +1629,14 @@ impl StartTrackedTarget {
             let _ = do_set_value(self.do_iface, props.fe_vert_align, props.vert_bottom_box);
         }
         self.dims_forced = true;
+        self.keep_fitted(props);
     }
 
     /// Gives width, height and position back to Windows, but only if they were changed here.
     unsafe fn release_dims(&mut self, props: &StartPropsCopy) {
         let was_forced = std::mem::take(&mut self.dims_forced);
+        self.fitting = false;
+        self.fitted = 0.0;
         for (saved, prop) in [
             (&mut self.orig_width, props.fe_width),
             (&mut self.orig_min_width, props.fe_min_width),
@@ -1577,6 +1658,9 @@ impl StartTrackedTarget {
 impl Drop for StartTrackedTarget {
     fn drop(&mut self) {
         unsafe {
+            if let Some(watch) = self.layout.take() {
+                stop_watching_layout(watch);
+            }
             if !self.do2_iface.is_null() {
                 let vtbl = &**(self.do2_iface as *const *const IDependencyObject2Vtbl);
                 for (dp, token) in self.cb_tokens.drain(..) {
@@ -1688,6 +1772,9 @@ unsafe fn register_start_target_on_ui_thread(
         do_iface,
         do2_iface,
         cb_tokens: Vec::new(),
+        fitting: false,
+        fitted: 0.0,
+        layout: None,
         orig_bg: PropSnapshot::default(),
         orig_border_brush: PropSnapshot::default(),
         orig_border_thickness: PropSnapshot::default(),
@@ -1920,6 +2007,21 @@ unsafe fn apply_surface_border_style(
 unsafe fn fits_its_content(props: &StartPropsCopy, target: &StartTrackedTarget) -> bool {
     let (is_classic, _) = inspect_host_frame_context(props.vth_statics, target.insp, target.do_iface);
     !is_classic && detect_visible_companion_width(props.vth_statics, target.do_iface).is_none()
+}
+
+/// Recommended can grow, and Show all needs the whole height.
+unsafe fn refit_on_layout(key: usize) {
+    if GLOBAL_SHUTDOWN.load(Ordering::Acquire) || crate::is_modifying() {
+        return;
+    }
+    START_UI_STATE.with(|cell| {
+        let Ok(mut state) = cell.try_borrow_mut() else { return };
+        let Some(props) = state.props.as_ref().map(|props| props.copy_ptrs()) else { return };
+        if let Some(target) = state.targets.get_mut(&key) {
+            let _changing = crate::ModifyingGuard::enter();
+            target.keep_fitted(&props);
+        }
+    });
 }
 
 unsafe fn apply_target_on_ui_thread(
@@ -2450,6 +2552,11 @@ unsafe fn apply_target_on_ui_thread(
                             cfg.size
                         ));
                     }
+                    target.fitting = allow_compact_h && !is_classic && obj_name == "MainMenu";
+                    if target.fitting && target.layout.is_none() {
+                        let key = target.key;
+                        target.layout = watch_layout(target.insp, move || unsafe { refit_on_layout(key) });
+                    }
                     if !forces_size(cfg.size) {
                         let menu = obj_name == "MainMenu" || obj_type.ends_with("StartSizingFrame");
                         if allow_compact_h && !is_classic && (menu || obj_name == "AnimationRoot") {
@@ -2537,17 +2644,7 @@ unsafe fn apply_target_on_ui_thread(
                                 let _ = do_set_value(target.do_iface, props.fe_min_height, zh);
                                 com_release(zh);
                             }
-                            if all_hidden {
-                                let mhb = boxed_double(dims.menu_h);
-                                if !mhb.is_null() {
-                                    let _ = do_set_value(target.do_iface, props.fe_max_height, mhb);
-                                    com_release(mhb);
-                                }
-                            } else {
-                                target
-                                    .orig_max_height
-                                    .restore(target.do_iface, props.fe_max_height, false);
-                            }
+                            target.keep_fitted(&props);
                             if !props.fe_vert_align.is_null() && !props.vert_bottom_box.is_null() {
                                 let _ = do_set_value(
                                     target.do_iface,
@@ -2556,6 +2653,7 @@ unsafe fn apply_target_on_ui_thread(
                                 );
                             }
                         } else {
+                            target.fitted = 0.0;
                             target
                                 .orig_min_height
                                 .restore(target.do_iface, props.fe_min_height, false);
@@ -3900,6 +3998,9 @@ mod tests {
         assert_eq!(open_panel_width(0.0), 0.0);
         assert_eq!(open_panel_width(320.0), 320.0);
         assert!(is_start_itself("FrameRoot"));
+        assert_eq!(height_for(866.0, 736.0, 211.0), Some(341.0));
+        assert_eq!(height_for(341.0, 211.0, 211.0), Some(341.0));
+        assert_eq!(height_for(0.0, 0.0, 211.0), None);
         assert!(!is_start_itself("RightCompanionContainerGrid"));
     }
 

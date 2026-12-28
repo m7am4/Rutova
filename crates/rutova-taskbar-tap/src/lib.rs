@@ -1264,6 +1264,47 @@ struct WinRtSize {
     height: f32,
 }
 
+/// The height a part asks for, however tall it was made.
+pub(crate) unsafe fn ui_wanted_height(obj: *mut c_void) -> f64 {
+    let ui = com_qi(obj, &IID_IUI_ELEMENT);
+    if ui.is_null() {
+        return 0.0;
+    }
+    type GetSizeFn = unsafe extern "system" fn(*mut c_void, *mut WinRtSize) -> HRESULT;
+    let get: GetSizeFn = vtable_slot(ui, 6);
+    let mut size = WinRtSize { width: 0.0, height: 0.0 };
+    let read = get(ui, &mut size).is_ok() && size.height.is_finite();
+    com_release(ui);
+    if read { f64::from(size.height) } else { 0.0 }
+}
+
+/// Calls back after Windows has laid out the page of a part. Give the result to `stop_watching_layout`.
+pub(crate) unsafe fn watch_layout(obj: *mut c_void, then: impl Fn() + Send + 'static) -> Option<(*mut c_void, i64)> {
+    let fe = com_qi(obj, &IID_IFRAMEWORK_ELEMENT);
+    if fe.is_null() {
+        return None;
+    }
+    let handler = EventHandler::<windows::core::IInspectable>::new(move |_, _| {
+        then();
+        Ok(())
+    });
+    type AddFn = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut i64) -> HRESULT;
+    let add: AddFn = vtable_slot(fe, 49);
+    let mut token = 0i64;
+    if add(fe, handler.as_raw(), &mut token).is_ok() && token != 0 {
+        return Some((fe, token));
+    }
+    com_release(fe);
+    None
+}
+
+pub(crate) unsafe fn stop_watching_layout((fe, token): (*mut c_void, i64)) {
+    type RemoveFn = unsafe extern "system" fn(*mut c_void, i64) -> HRESULT;
+    let remove: RemoveFn = vtable_slot(fe, 50);
+    let _ = remove(fe, token);
+    com_release(fe);
+}
+
 pub(crate) unsafe fn ui_is_visible(obj: *mut c_void) -> bool {
     let ui = com_qi(obj, &IID_IUI_ELEMENT);
     if ui.is_null() {
