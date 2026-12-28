@@ -15,6 +15,10 @@ pub enum Part {
     Enter,
     Camera,
     Rise,
+    /// The picture making room for the panel, and the page buttons:
+    Slide,
+    /// The last page over the new one:
+    Fade,
 }
 
 impl Part {
@@ -23,7 +27,8 @@ impl Part {
         match self {
             Self::Press | Self::Knob => 0.025,
             Self::Hover => 0.040,
-            Self::On | Self::Popup => 0.050,
+            Self::Fade => 0.035,
+            Self::On | Self::Popup | Self::Slide => 0.050,
             Self::Enter => 0.060,
             Self::List | Self::Scroll => 0.065,
             Self::Rise => 0.075,
@@ -34,7 +39,7 @@ impl Part {
     /// Distance that no longer shows.
     fn close_enough(self) -> f32 {
         match self {
-            Self::Scroll | Self::Camera => 0.4,
+            Self::Scroll | Self::Camera | Self::Slide => 0.4,
             Self::Rise => 0.002,
             Self::List => 0.006,
             _ => 0.012,
@@ -125,7 +130,7 @@ impl Motion {
             let seconds = seconds.max(0.0);
             let left = (-seconds / key.2.pace()).exp();
             let away = track.value - track.target;
-            if matches!(key.2, Part::Camera | Part::Rise) {
+            if matches!(key.2, Part::Camera | Part::Rise | Part::Slide) {
                 let push = track.speed + away / key.2.pace();
                 track.value = track.target + (away + push * seconds) * left;
                 track.speed = (track.speed - push * seconds / key.2.pace()) * left;

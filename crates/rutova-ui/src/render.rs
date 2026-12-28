@@ -57,6 +57,7 @@ pub struct View {
     pub clock: (String, String),
     pub camera: desktop_preview::Camera,
     pub camera_moving: bool,
+    pub stage_w: f32,
     pub screen_wide: f32,
     pub start_rise: f32,
     pub wheel_open: f32,
@@ -129,6 +130,7 @@ impl Default for View {
             clock: ("10:24".into(), String::new()),
             camera: desktop_preview::Camera { x: 0.0, y: 0.0, w: 0.0 },
             camera_moving: false,
+            stage_w: 0.0,
             screen_wide: 1920.0,
             start_rise: 0.0,
             wheel_open: 0.0,
@@ -183,7 +185,7 @@ fn stage(c: &mut Canvas, s: &Scene, v: &View) {
     let area = c.snapped(s.stage);
     c.clip(area);
     if v.page == PAGE_DESKTOP && v.camera.w > 0.0 {
-        let zoom = area.w / v.camera.w;
+        let zoom = v.stage_w / v.camera.w;
         c.look(zoom, v.camera.x - area.x / zoom, v.camera.y - area.y / zoom, v.camera_moving);
         desktop_preview::backdrop(c, Rect::new(0.0, 0.0, area.w, area.h), v, &v.fit);
         desktop_preview::draw(c, s.preview, v, v.start_rise);

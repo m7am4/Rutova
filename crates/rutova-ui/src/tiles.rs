@@ -437,8 +437,10 @@ fn page_button(c: &mut Canvas, r: Rect, v: &Component) {
     if v.selected {
         let text_w = c.text_width(&v.label, 12.0, true);
         let x = r.x + (r.w - text_w - 27.0) / 2.0;
+        c.clip(r);
         c.symbol(sign, Rect::new(x, r.y, 18.0, r.h), 17.0, ink);
         c.label(&v.label, Rect::new(x + 27.0, r.y, text_w + 6.0, r.h), 12.0, ink, true, false);
+        c.unclip();
     } else {
         c.symbol(sign, r, 18.0, ink);
     }

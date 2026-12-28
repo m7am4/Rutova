@@ -650,6 +650,7 @@ struct App {
     wheel_hover: Option<usize>,
     closing_popup: Option<(i32, Rect, Vec<String>)>,
     camera_window: (f32, f32),
+    slide_window: (f32, f32),
     recording_radial_trigger: bool,
     search: search_page::SearchPage,
     recorded_key: bool,
@@ -1041,6 +1042,7 @@ impl App {
             wheel_hover: None,
             closing_popup: None,
             camera_window: (0.0, 0.0),
+            slide_window: (0.0, 0.0),
             recording_radial_trigger: false,
             recorded_key: false,
             search: Default::default(),
@@ -2465,6 +2467,36 @@ impl App {
         self.motion.at((0, 0, Part::Enter), 1.0);
     }
 
+    /// Fades out what is shown now while the next page takes its place.
+    fn leave(&mut self) {
+        self.motion.enabled = !self.still_capture && animations_wanted();
+        if self.motion.enabled {
+            self.canvas.keep();
+            self.motion.jump((0, 0, Part::Fade), 1.0);
+            self.motion.at((0, 0, Part::Fade), 0.0);
+        }
+    }
+
+    /// How much wider the picture still is than it will be, in whole pixels.
+    fn slide(&mut self) -> f32 {
+        let (wide, window) = (self.scene.stage.w, (self.scene.width, self.scene.height));
+        let resized = std::mem::replace(&mut self.slide_window, window) != window;
+        if resized {
+            self.motion.jump((0, 0, Part::Slide), wide);
+            for id in TAB_WALLPAPER..=TAB_SEARCH {
+                if let Some(rect) = self.control(id).map(|button| button.rect) {
+                    self.motion.jump((id, 0, Part::Slide), rect.x);
+                    self.motion.jump((id, 1, Part::Slide), rect.w);
+                }
+            }
+        }
+        if wide <= 0.0 {
+            return 0.0;
+        }
+        let scale = self.dpi as f32 / 96.0;
+        ((self.motion.at((0, 0, Part::Slide), wide) - wide) * scale).round() / scale
+    }
+
     /// Moves the view of the Desktop page towards the part its tab is about.
     fn follow_with_camera(&mut self, view: &mut View) {
         let window = (self.scene.stage.w, self.scene.stage.h);
@@ -2520,7 +2552,7 @@ impl App {
                     self.repaint_area(self.scene.right);
                 }
                 Part::Popup => self.repaint_area(self.popup_rect),
-                Part::Camera | Part::Rise => camera = true,
+                Part::Camera | Part::Rise | Part::Slide | Part::Fade => camera = true,
                 _ => self.touch(id),
             }
         }
@@ -5479,23 +5511,46 @@ impl App {
         let paint_ok = if began {
             self.canvas.clip_pixels(dirty);
             self.motion.begin_paint();
-            let scene = self.scene.clone();
+            let mut scene = self.scene.clone();
             let mut view = self.view();
+            view.stage_w = scene.stage.w;
             if self.page == PAGE_DESKTOP {
                 self.follow_with_camera(&mut view);
+            }
+            let slide = self.slide();
+            let panel = self.scene.panel;
+            let on_panel = |r: Rect| panel.w > 0.0 && r.x >= panel.x && r.y < panel.bottom();
+            scene.stage.w += slide;
+            scene.panel.x += slide;
+            if self.page == PAGE_DESKTOP {
+                scene.preview.w += slide;
+            }
+            for caption in scene.captions.iter_mut().filter(|one| one.pane == Pane::Shell && on_panel(one.rect)) {
+                caption.rect.x += slide;
             }
             render::shell(&mut self.canvas, &scene, &view);
             for placement in &scene.controls {
                 if placement.visible && placement.pane == Pane::Shell {
-                    if let Some(widget) = self.control(placement.id).cloned() {
+                    if let Some(mut widget) = self.control(placement.id).cloned() {
+                        if (TAB_WALLPAPER..=TAB_SEARCH).contains(&widget.id) {
+                            let (x, w) = (widget.rect.x, widget.rect.w);
+                            widget.rect.x = self.motion.at((widget.id, 0, Part::Slide), x);
+                            widget.rect.w = self.motion.at((widget.id, 1, Part::Slide), w);
+                        } else if slide != 0.0 && on_panel(widget.rect) {
+                            self.canvas.offset(slide, 0.0);
+                        }
                         self.paint_widget(&widget);
+                        self.canvas.offset(0.0, 0.0);
                     }
                 }
             }
             let entered = self.motion.at((0, 0, Part::Enter), 1.0);
             for pane in [Pane::Center, Pane::Right] {
-                let viewport = self.viewport(pane);
+                let mut viewport = self.viewport(pane);
                 let right = pane == Pane::Right;
+                if right {
+                    viewport.x += slide;
+                }
                 let offset = self.drawn_scroll(pane);
                 self.canvas.offset(0.0, 0.0);
                 self.canvas.clip(viewport);
@@ -5573,6 +5628,9 @@ impl App {
                     self.canvas.unclip();
                 }
             }
+            let fade = self.motion.at((0, 0, Part::Fade), 0.0);
+            let above = self.control(TAB_WALLPAPER).map_or(scene.height, |button| button.rect.y - 4.0);
+            self.canvas.draw_kept(above, fade);
             self.paint_picker();
             if self.update_modal_open {
                 let step = self.update_step();
@@ -7026,19 +7084,24 @@ impl App {
                     self.stop_radial_recording(true);
                 }
                 self.stop_search_recording();
-                let from_wallpaper = self.page != id - TAB_WALLPAPER;
+                let other = self.page != id - TAB_WALLPAPER;
+                let picture = self.scene.stage.w;
+                if other {
+                    self.leave();
+                }
                 self.page = id - TAB_WALLPAPER;
                 if self.page == layout::PAGE_SEARCH {
                     self.reload_search();
                 }
                 self.enabled();
                 self.enter();
-                if from_wallpaper && self.page == PAGE_DESKTOP {
-                    for (row, value) in [0.0, 0.0, self.scene.stage.w].into_iter().enumerate() {
-                        self.motion.jump((0, row as i32, Part::Camera), value);
-                    }
+                if other {
+                    self.camera_window = (0.0, 0.0);
                 }
                 self.place();
+                if picture > 0.0 && self.scene.stage.w > 0.0 && picture != self.scene.stage.w {
+                    self.motion.jump((0, 0, Part::Enter), 1.0);
+                }
                 if self.page == layout::PAGE_PREFERENCES && !self.busy {
                     self.job("startup-query", false);
                 }
@@ -7082,7 +7145,7 @@ impl App {
                     INSPECTOR_CLOSED
                 };
                 self.right_scroll[layout::PAGE_WALLPAPER as usize] = 0;
-                self.enter();
+                self.leave();
                 self.place();
                 return;
             }

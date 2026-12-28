@@ -185,6 +185,7 @@ pub struct Canvas {
     symbols: HashMap<i32, IDWriteTextFormat>,
     stops: HashMap<[(u32, u16); 3], ID2D1GradientStopCollection>,
     images: HashMap<u64, ID2D1Bitmap>,
+    kept: Option<ID2D1Bitmap>,
     scale: f32,
     window_scale: f32,
     origin: (f32, f32),
@@ -212,6 +213,7 @@ impl Canvas {
             symbols: HashMap::new(),
             stops: HashMap::new(),
             images: HashMap::new(),
+            kept: None,
             scale: 1.0,
             window_scale: 1.0,
             origin: (0.0, 0.0),
@@ -1274,7 +1276,48 @@ impl Canvas {
         self.images.remove(&id);
     }
 
+    /// Remembers what the window shows now, to fade it out over what comes next.
+    pub fn keep(&mut self) {
+        self.kept = None;
+        let (Some(target), Some(sheet)) = (&self.target, &self.sheet) else {
+            return;
+        };
+        let look = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        let size = D2D_SIZE_U { width: sheet.size.0, height: sheet.size.1 };
+        self.kept = unsafe {
+            target
+                .CreateBitmap(size, None, 0, &look)
+                .and_then(|copy| copy.CopyFromRenderTarget(None, target, None).map(|()| copy))
+                .ok()
+        };
+    }
+
+    /// Draws the remembered window above `bottom`, and forgets it once it cannot be seen.
+    pub fn draw_kept(&mut self, bottom: f32, opacity: f32) {
+        if opacity <= 0.0 {
+            self.kept = None;
+        }
+        let (Some(kept), Some(target)) = (&self.kept, &self.target) else {
+            return;
+        };
+        let size = unsafe { kept.GetPixelSize() };
+        let bottom = (bottom * self.window_scale).round().min(size.height as f32);
+        let part = D2D_RECT_F { left: 0.0, top: 0.0, right: size.width as f32, bottom };
+        let plain = Matrix3x2 { M11: 1.0, M22: 1.0, ..Default::default() };
+        unsafe {
+            target.SetTransform(&plain);
+            target.DrawBitmap(kept, Some(&part), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, Some(&part));
+        }
+        let (x, y) = self.origin;
+        self.offset(x, y);
+    }
+
     pub fn release_render_target(&mut self) {
+        self.kept = None;
         self.images.clear();
         self.stops.clear();
         self.brush = None;
@@ -1330,6 +1373,25 @@ mod tests {
                 assert_eq!(at(30, 190)[..3], [0, 0, 0]);
                 assert!(at(10, 190)[..3].iter().all(|v| (127..=128).contains(v)));
             }
+        }
+    }
+
+    #[test]
+    fn the_last_window_fades_over_the_new_one() {
+        let whole = RECT { left: 0, top: 0, right: 40, bottom: 40 };
+        let mut canvas = Canvas::new();
+        assert!(canvas.begin((40, 40), whole, 96));
+        canvas.fill(Rect::new(0.0, 0.0, 40.0, 40.0), 0xFFFFFF, 0.0);
+        assert!(canvas.end());
+        canvas.keep();
+        for (opacity, seen) in [(0.5, 127..=128), (0.0, 0..=0), (0.5, 0..=0)] {
+            assert!(canvas.begin((40, 40), whole, 96));
+            canvas.fill(Rect::new(0.0, 0.0, 40.0, 40.0), 0x000000, 0.0);
+            canvas.draw_kept(20.0, opacity);
+            assert!(canvas.end());
+            let pixels = canvas.pixels().unwrap();
+            assert!(seen.contains(&pixels[(10 * 40 + 10) * 4]), "{opacity}");
+            assert_eq!(pixels[(30 * 40 + 10) * 4], 0);
         }
     }
 
