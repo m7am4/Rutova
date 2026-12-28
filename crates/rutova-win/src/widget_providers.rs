@@ -2812,6 +2812,9 @@ fn media_session_loop(shared: Shared, gen: Arc<AtomicU64>) {
                 s.info = next_info;
                 gen.fetch_add(1, Ordering::Release);
             }
+            if s.stop {
+                return;
+            }
             if !s.pending.is_empty() || s.news.any {
                 continue;
             }
@@ -3169,6 +3172,18 @@ mod tests {
         assert_eq!(played_part(50, 100, 0, 9_000, true), 0.5);
         assert_eq!(played_part(50, 100, 2_000, 1_000, true), 0.5);
         assert_eq!(played_part(5, 0, 0, 0, true), 0.0);
+    }
+
+    #[test]
+    fn listening_to_players_stops_at_once() {
+        for wait in [0, 30, 120, 400] {
+            let mut worker = MediaSessionWorker::new();
+            worker.set_enabled(true);
+            std::thread::sleep(Duration::from_millis(wait));
+            let asked = Instant::now();
+            drop(worker);
+            assert!(asked.elapsed() < Duration::from_secs(8), "after {wait} ms: {:?}", asked.elapsed());
+        }
     }
 
     #[test]

@@ -5906,6 +5906,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                 let _ = PostMessageW(Some(hwnd), LAYOUT_MESSAGE, WPARAM(0), LPARAM(0));
             }
         }
+        if message == WM_ACTIVATE && (w.0 as u32) & 0xFFFF == WA_INACTIVE {
+            unsafe { SetTimer(Some(hwnd), TIMER_REST, REST_AFTER_MS, None) };
+        }
         if message >= WM_APP {
             DEFERRED_MESSAGES.with(|queue| {
                 let mut queue = queue.borrow_mut();
