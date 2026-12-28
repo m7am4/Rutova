@@ -5209,7 +5209,12 @@ impl App {
                 if tiles::is_screen(widget.id) {
                     component.image = self.screen_picture(widget.id);
                 }
-                tiles::button(&mut self.canvas, rect, &component);
+                if tiles::is_screen_mode(widget.id) {
+                    let screens = self.screen_bounds();
+                    tiles::screen_mode(&mut self.canvas, rect, &component, &screens);
+                } else {
+                    tiles::button(&mut self.canvas, rect, &component);
+                }
             }
         }
     }

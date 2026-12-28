@@ -269,11 +269,6 @@ pub fn button(c: &mut Canvas, r: Rect, v: &Component) {
         c.symbol(sign, r, 15.0, ink.0);
         return;
     }
-    if (SCREEN_MODE_BASE..SCREEN_MODE_BASE + 3).contains(&v.id) {
-        mode_picture(c, r, v.id - SCREEN_MODE_BASE, ink.0);
-        c.label(&v.label, Rect::new(r.x, r.bottom() - 27.0, r.w, 20.0), 10.5, ink.0, v.selected, true);
-        return;
-    }
     if (245..=247).contains(&v.id) || v.id == 254 {
         fit_picture(c, r, &v.label, ink.0);
         c.label(&v.label, Rect::new(r.x, r.bottom() - 27.0, r.w, 20.0), 10.5, ink.0, v.selected, true);
@@ -413,22 +408,31 @@ fn screen(c: &mut Canvas, r: Rect, v: &Component) {
     ring(c, r, v, 0.0);
 }
 
-/// Two screens: each its own picture, the same one twice, or one across both.
-fn mode_picture(c: &mut Canvas, r: Rect, mode: i32, ink: u32) {
-    let (w, h, gap) = (25.0, 18.0, 4.0);
-    let (x, y) = (r.x + r.w / 2.0 - w - gap / 2.0, r.y + 14.0);
-    for index in 0..2 {
-        let one = Rect::new(x + index as f32 * (w + gap), y, w, h);
-        c.border(one, ink, 1.4, 4.0);
-        let (cx, cy) = (one.x + w / 2.0, y + h / 2.0);
-        match (mode, index) {
-            (0, 0) | (1, _) => c.dot(cx, cy, 4.5, ink),
-            (0, _) => c.fill(Rect::new(cx - 4.5, cy - 4.5, 9.0, 9.0), ink, 1.5),
-            _ => {}
+pub fn is_screen_mode(id: i32) -> bool {
+    (SCREEN_MODE_BASE..SCREEN_MODE_BASE + 3).contains(&id)
+}
+
+/// Your own screens in small: each its own picture, the same one on all, or one across them.
+pub fn screen_mode(c: &mut Canvas, r: Rect, v: &Component, screens: &[[i32; 4]]) {
+    let r = plate(c, r, v, v.on_t);
+    let ink = inks(v, v.on_t).0;
+    c.label(&v.label, Rect::new(r.x, r.bottom() - 27.0, r.w, 20.0), 10.5, ink, v.selected, true);
+    let places = screen_places(Rect::new(r.x + 10.0, r.y + 9.0, r.w - 20.0, 30.0), screens);
+    let mode = v.id - SCREEN_MODE_BASE;
+    for (index, one) in places.iter().enumerate() {
+        if mode == 2 {
+            c.fill(Rect::new(one.x - 1.25, one.y - 1.25, one.w + 2.5, one.h + 2.5), ink, 2.0);
+            continue;
         }
-    }
-    if mode == 2 {
-        c.fill(Rect::new(x + 6.0, y + h / 2.0 - 3.5, 2.0 * w + gap - 12.0, 7.0), ink, 3.5);
+        c.border(*one, ink, 1.4, 4.0f32.min(one.h / 4.0));
+        let (x, y) = (one.x + one.w / 2.0, one.y + one.h / 2.0);
+        let size = (one.w.min(one.h) * 0.25).clamp(1.5, 4.5);
+        let shape = if mode == 0 { index % 3 } else { 0 };
+        match shape {
+            0 => c.dot(x, y, size, ink),
+            1 => c.fill(Rect::new(x - size, y - size, size * 2.0, size * 2.0), ink, 1.0),
+            _ => c.fill(Rect::new(x - size * 1.4, y - size * 0.5, size * 2.8, size), ink, size * 0.5),
+        }
     }
 }
 
