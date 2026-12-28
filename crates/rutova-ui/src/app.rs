@@ -2740,7 +2740,10 @@ impl App {
         if !self.desk_known && self.still_capture {
             return (self.preview_bitmap.clone(), self.fit.clone(), None);
         }
-        (self.library_bitmaps.get(poster).cloned(), fit.clone(), None)
+        // Until the desktop is read, the picture from the list of wallpapers does.
+        let listed = self.library.find(&self.current_asset).map(|at| text(&self.library.entries[at], "poster", ""));
+        let ready = self.library_bitmaps.get(poster).or_else(|| self.library_bitmaps.get(&listed?)).cloned();
+        (ready, fit.clone(), Some(0x1C1C1C))
     }
 
     fn spawn_update_check(&self, asked: bool) {
@@ -5121,7 +5124,7 @@ impl App {
         }
         if matches!(self.page, PAGE_DESKTOP | layout::PAGE_WIDGETS) {
             view.seen = Arc::clone(&self.seen);
-            if self.looked_at.is_some() {
+            if self.looked_at.is_some() || !self.still_capture {
                 view.clock = rutova_win::real_desk::clock();
             }
             (view.preview, view.fit, view.desk_colour) = self.desk_look();
