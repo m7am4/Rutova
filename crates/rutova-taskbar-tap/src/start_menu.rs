@@ -1521,6 +1521,31 @@ struct StartTrackedTarget {
 
 impl StartTrackedTarget {
     /// Gives width, height and position back to Windows, but only if they were changed here:
+    /// As tall as what is in it, standing on the taskbar. The width stays what Windows made it.
+    unsafe fn fit_height(&mut self, props: &StartPropsCopy, stands: bool) {
+        for (saved, prop) in [
+            (&mut self.orig_width, props.fe_width),
+            (&mut self.orig_min_width, props.fe_min_width),
+            (&mut self.orig_max_width, props.fe_max_width),
+            (&mut self.orig_max_height, props.fe_max_height),
+            (&mut self.orig_horiz_align, props.fe_horiz_align),
+            (&mut self.orig_margin, props.fe_margin),
+        ] {
+            if self.dims_forced {
+                saved.restore(self.do_iface, prop, false);
+            }
+        }
+        let zero = boxed_double(0.0);
+        if !zero.is_null() {
+            let _ = do_set_value(self.do_iface, props.fe_min_height, zero);
+            com_release(zero);
+        }
+        if stands && !props.fe_vert_align.is_null() && !props.vert_bottom_box.is_null() {
+            let _ = do_set_value(self.do_iface, props.fe_vert_align, props.vert_bottom_box);
+        }
+        self.dims_forced = true;
+    }
+
     unsafe fn release_dims(&mut self, props: &StartPropsCopy) {
         let was_forced = std::mem::take(&mut self.dims_forced);
         for (saved, prop) in [
@@ -1881,6 +1906,12 @@ unsafe fn apply_surface_border_style(
         cfg.corner_radius,
     );
     target.bg_modified = true;
+}
+
+/// The older Start and one with the phone panel beside it keep their height.
+unsafe fn fits_its_content(props: &StartPropsCopy, target: &StartTrackedTarget) -> bool {
+    let (is_classic, _) = inspect_host_frame_context(props.vth_statics, target.insp, target.do_iface);
+    !is_classic && detect_visible_companion_width(props.vth_statics, target.do_iface).is_none()
 }
 
 unsafe fn apply_target_on_ui_thread(
@@ -2292,7 +2323,7 @@ unsafe fn apply_target_on_ui_thread(
                             host_avail,
                             companion_w,
                         );
-                        let compact_h = cfg.hide_recommended && cfg.hide_all_apps;
+                        let compact_h = cfg.hide_all_apps;
                         target
                             .orig_horiz_align
                             .restore(target.do_iface, props.fe_horiz_align, false);
@@ -2337,6 +2368,11 @@ unsafe fn apply_target_on_ui_thread(
                             target
                                 .orig_margin
                                 .restore(target.do_iface, props.fe_margin, false);
+                        }
+                        target.dims_forced = true;
+                    } else if cfg.hide_all_apps && fits_its_content(&props, target) {
+                        if !props.fe_vert_align.is_null() && !props.vert_bottom_box.is_null() {
+                            let _ = do_set_value(target.do_iface, props.fe_vert_align, props.vert_bottom_box);
                         }
                         target.dims_forced = true;
                     } else {
@@ -2396,10 +2432,16 @@ unsafe fn apply_target_on_ui_thread(
                         host_avail,
                         companion_w,
                     );
-                    let compact_h = cfg.hide_recommended && cfg.hide_all_apps;
-                    let allow_compact_h = compact_h && dims.clamp_compact_height;
+                    let all_hidden = cfg.hide_recommended && cfg.hide_all_apps;
+                    let shorter = if is_classic { all_hidden } else { cfg.hide_all_apps };
+                    let allow_compact_h = shorter && dims.clamp_compact_height;
                     if !forces_size(cfg.size) {
-                        target.release_dims(&props);
+                        let menu = obj_name == "MainMenu" || obj_type.ends_with("StartSizingFrame");
+                        if allow_compact_h && !is_classic && (menu || obj_name == "AnimationRoot") {
+                            target.fit_height(&props, menu);
+                        } else {
+                            target.release_dims(&props);
+                        }
                     } else if obj_name == "FrameRoot" || obj_type.ends_with("StartBlendedFlexFrame") {
                         target
                             .orig_width
@@ -2480,10 +2522,16 @@ unsafe fn apply_target_on_ui_thread(
                                 let _ = do_set_value(target.do_iface, props.fe_min_height, zh);
                                 com_release(zh);
                             }
-                            let mhb = boxed_double(dims.menu_h);
-                            if !mhb.is_null() {
-                                let _ = do_set_value(target.do_iface, props.fe_max_height, mhb);
-                                com_release(mhb);
+                            if all_hidden {
+                                let mhb = boxed_double(dims.menu_h);
+                                if !mhb.is_null() {
+                                    let _ = do_set_value(target.do_iface, props.fe_max_height, mhb);
+                                    com_release(mhb);
+                                }
+                            } else {
+                                target
+                                    .orig_max_height
+                                    .restore(target.do_iface, props.fe_max_height, false);
                             }
                             if !props.fe_vert_align.is_null() && !props.vert_bottom_box.is_null() {
                                 let _ = do_set_value(

@@ -388,7 +388,7 @@ fn start_menu_parts(unit: f32, sm: &StartMenuSettings) -> [f32; 5] {
 fn start_menu_rect(screen: Rect, bar_h: f32, sm: &StartMenuSettings) -> Rect {
     let unit = screen.h / 100.0;
     let w = screen.w * start_menu_share(sm);
-    let h = if sm.enabled && sm.size == "windows" {
+    let h = if sm.enabled && sm.size == "windows" && !sm.hide_all_apps {
         79.0 * unit
     } else {
         7.0 * unit + start_menu_parts(unit, sm).iter().sum::<f32>()

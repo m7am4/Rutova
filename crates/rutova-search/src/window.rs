@@ -1981,38 +1981,44 @@ impl Panel {
         }
     }
 
-    /// Runs until told to quit or until the runtime has ended.
-    pub fn stay(&mut self, owner: Option<HANDLE>) {
+    /// Runs until told to quit or until the runtime has ended. The messages change the panel
+    /// through its window, so the loop itself holds only a pointer to it.
+    pub fn stay(self: Box<Self>, owner: Option<HANDLE>) {
+        let panel = Box::into_raw(self);
+        unsafe {
+            SetWindowLongPtrW((*panel).window, GWLP_USERDATA, panel as isize);
+            Self::wait_for_messages(panel, owner);
+            drop(Box::from_raw(panel));
+        }
+    }
+
+    unsafe fn wait_for_messages(panel: *mut Self, owner: Option<HANDLE>) {
         let handles: Vec<HANDLE> = owner.into_iter().collect();
         loop {
             // A fade takes one step for every picture of the screen.
-            let fading = self.fade.start.is_some();
+            let fading = (*panel).fade.start.is_some();
             if fading {
-                self.fade_step();
-                if unsafe { DwmFlush() }.is_err() {
+                (*panel).fade_step();
+                if DwmFlush().is_err() {
                     std::thread::sleep(std::time::Duration::from_millis(8));
                 }
             }
-            let woke = unsafe {
-                MsgWaitForMultipleObjects(
-                    if handles.is_empty() { None } else { Some(&handles) },
-                    false,
-                    if fading { 0 } else { u32::MAX },
-                    QS_ALLINPUT,
-                )
-            };
+            let woke = MsgWaitForMultipleObjects(
+                if handles.is_empty() { None } else { Some(&handles) },
+                false,
+                if fading { 0 } else { u32::MAX },
+                QS_ALLINPUT,
+            );
             if !handles.is_empty() && woke == WAIT_OBJECT_0 {
                 return;
             }
             let mut message = MSG::default();
-            while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
+            while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
                 if message.message == WM_QUIT {
                     return;
                 }
-                unsafe {
-                    let _ = TranslateMessage(&message);
-                    DispatchMessageW(&message);
-                }
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
             }
         }
     }
