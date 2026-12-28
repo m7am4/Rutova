@@ -42,6 +42,8 @@ pub struct TaskbarSettings {
     pub start_menu_style: String,
     pub all_monitors: bool,
     pub win11_xaml_tap: bool,
+    pub clock_seconds: bool,
+    pub middle_click_close: bool,
 }
 
 impl Default for TaskbarSettings {
@@ -61,6 +63,8 @@ impl Default for TaskbarSettings {
             start_menu_style: "same".into(),
             all_monitors: true,
             win11_xaml_tap: true,
+            clock_seconds: false,
+            middle_click_close: false,
         }
     }
 }
@@ -165,7 +169,9 @@ impl TaskbarSettings {
             .set("maximized_style", self.maximized_style.clone())
             .set("start_menu_style", self.start_menu_style.clone())
             .set("all_monitors", self.all_monitors)
-            .set("win11_xaml_tap", self.win11_xaml_tap);
+            .set("win11_xaml_tap", self.win11_xaml_tap)
+            .set("clock_seconds", self.clock_seconds)
+            .set("middle_click_close", self.middle_click_close);
         value
     }
 
@@ -188,6 +194,8 @@ impl TaskbarSettings {
                 "start_menu_style",
                 "all_monitors",
                 "win11_xaml_tap",
+                "clock_seconds",
+                "middle_click_close",
             ],
         )?;
         if let Some(schema) = value.get("schema").and_then(Json::as_f64) {
@@ -220,6 +228,8 @@ impl TaskbarSettings {
         }
         parse_bool(value, "all_monitors", &mut out.all_monitors)?;
         parse_bool(value, "win11_xaml_tap", &mut out.win11_xaml_tap)?;
+        parse_bool(value, "clock_seconds", &mut out.clock_seconds)?;
+        parse_bool(value, "middle_click_close", &mut out.middle_click_close)?;
         out.style = match out.style.as_str() {
             "dock" => "shelf".into(),
             "tiles" => "prism".into(),
@@ -252,6 +262,8 @@ mod tests {
         assert_eq!(s.corner_radius, 0);
 
         s.enabled = true;
+        s.clock_seconds = true;
+        s.middle_click_close = true;
         s.style = "islands".into();
         s.opacity = 84;
         s.floating = true;

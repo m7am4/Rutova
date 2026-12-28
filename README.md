@@ -52,7 +52,7 @@ The installer isn't signed, so Windows may show a warning before it opens.
     <td width="50%"><img src="docs/images/app-desktop.png" alt="Desktop page with taskbar styles shown on your own wallpaper" width="100%" /></td>
     <td width="50%" valign="top">
       <h3>Taskbar</h3>
-      Five styles (Clear, Pill, Islands, Shelf and Prism) or your own mix, shown on your own wallpaper before you pick one. Add live CPU, memory, graphics, network and disk numbers.
+      Five styles (Clear, Pill, Islands, Shelf and Prism) or your own mix, shown on your own wallpaper before you pick one. Add live CPU, memory, graphics, network and disk numbers, seconds on the clock, and close apps with a middle click on their icon.
     </td>
   </tr>
   <tr>
@@ -92,7 +92,7 @@ The installer isn't signed, so Windows may show a warning before it opens.
   </tr>
 </table>
 
-**Wallpaper:** play videos, GIFs and pictures. Press **Adjust** to change the fit, speed, colours and sound. Photos and videos are made clearer by themselves, and small ones are made larger. With more than one screen, click a screen to give it its own wallpaper, use the same one on all, or spread one across them.
+**Wallpaper:** play videos, GIFs and pictures. Press **Adjust** to change the fit, speed, colours and sound. Photos and videos are made clearer by themselves, and small ones are made larger. With more than one screen, click a screen to give it its own wallpaper, use the same one on all, or spread one across them. Switch on **Move with music** and the wallpaper follows the beat.
 
 ## Shortcuts
 

@@ -44,7 +44,7 @@ use std::time::Instant;
 use windows::core::{w, BOOL};
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_BORDER_COLOR,
+    DwmFlush, DwmSetWindowAttribute, DWMWA_BORDER_COLOR,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
@@ -72,7 +72,6 @@ const OPEN_KEY: i32 = 1;
 const WIN_KEY: i32 = 2;
 const FIRST_ITEM_KEY: i32 = 100;
 const PROBE_KEY: i32 = 2;
-const FADE: usize = 1;
 const BLINK: usize = 2;
 const TICK: usize = 3;
 const FREE: usize = 4;
@@ -742,9 +741,6 @@ impl Panel {
         let from = self.strength();
         self.fade = Fade { from, to, start: animations.as_bool().then(Instant::now) };
         self.fade_step();
-        if self.fade.start.is_some() {
-            unsafe { SetTimer(Some(self.window), FADE, USER_TIMER_MINIMUM, None) };
-        }
     }
 
     fn fade_step(&mut self) {
@@ -761,9 +757,6 @@ impl Panel {
         let over = self.fade.start.is_none_or(|s| s.elapsed().as_secs_f32() * 1000.0 >= FADE_MS);
         if over {
             self.fade.start = None;
-            unsafe {
-                let _ = KillTimer(Some(self.window), FADE);
-            }
             if self.leaving {
                 self.gone();
             }
@@ -1926,7 +1919,6 @@ impl Panel {
                 return Some(LRESULT(1));
             }
             WM_TIMER => match w.0 {
-                FADE => self.fade_step(),
                 BLINK => {
                     self.view.caret = !self.view.caret;
                     unsafe {
@@ -1993,11 +1985,19 @@ impl Panel {
     pub fn stay(&mut self, owner: Option<HANDLE>) {
         let handles: Vec<HANDLE> = owner.into_iter().collect();
         loop {
+            // A fade takes one step for every picture of the screen.
+            let fading = self.fade.start.is_some();
+            if fading {
+                self.fade_step();
+                if unsafe { DwmFlush() }.is_err() {
+                    std::thread::sleep(std::time::Duration::from_millis(8));
+                }
+            }
             let woke = unsafe {
                 MsgWaitForMultipleObjects(
                     if handles.is_empty() { None } else { Some(&handles) },
                     false,
-                    u32::MAX,
+                    if fading { 0 } else { u32::MAX },
                     QS_ALLINPUT,
                 )
             };

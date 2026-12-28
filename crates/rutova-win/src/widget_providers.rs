@@ -19,7 +19,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::f32::consts::PI;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::core::{GUID, PCSTR, PCWSTR};
@@ -1916,11 +1916,17 @@ fn send_icmp_echo_once(host: &str) -> Option<u32> {
 
 pub const SPECTRUM_BANDS: usize = 32;
 
+#[derive(Default)]
+struct Heard {
+    active: AtomicBool,
+    bands: Mutex<[f32; SPECTRUM_BANDS]>,
+    bass: AtomicU32,
+}
+
 pub struct AudioSpectrumWorker {
     enabled: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
-    active: Arc<AtomicBool>,
-    bands: Arc<Mutex<[f32; SPECTRUM_BANDS]>>,
+    heard: Arc<Heard>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -1935,8 +1941,7 @@ impl AudioSpectrumWorker {
         Self {
             enabled: Arc::new(AtomicBool::new(false)),
             stop: Arc::new(AtomicBool::new(false)),
-            active: Arc::new(AtomicBool::new(false)),
-            bands: Arc::new(Mutex::new([0.0; SPECTRUM_BANDS])),
+            heard: Arc::default(),
             thread: None,
         }
     }
@@ -1947,12 +1952,11 @@ impl AudioSpectrumWorker {
             self.stop.store(false, Ordering::Release);
             let en = self.enabled.clone();
             let st = self.stop.clone();
-            let act = self.active.clone();
-            let bnd = self.bands.clone();
+            let heard = self.heard.clone();
             self.thread = Some(
                 std::thread::Builder::new()
                     .name("rutova-wasapi-fft".into())
-                    .spawn(move || wasapi_loop(en, st, act, bnd))
+                    .spawn(move || wasapi_loop(en, st, heard))
                     .expect("spawn wasapi spectrum"),
             );
         } else if !enable && self.thread.is_some() {
@@ -1960,23 +1964,54 @@ impl AudioSpectrumWorker {
             if let Some(h) = self.thread.take() {
                 let _ = h.join();
             }
-            self.active.store(false, Ordering::Release);
-            *self.bands.lock().unwrap() = [0.0; SPECTRUM_BANDS];
+            self.heard.rest();
         }
     }
 
     pub fn is_active(&self) -> bool {
-        self.active.load(Ordering::Acquire)
+        self.heard.active.load(Ordering::Acquire)
     }
 
     pub fn bands(&self) -> [f32; SPECTRUM_BANDS] {
-        *self.bands.lock().unwrap()
+        *self.heard.bands.lock().unwrap()
+    }
+
+    /// Strength of the low notes just now, 0 to 1.
+    pub fn bass(&self) -> f32 {
+        f32::from_bits(self.heard.bass.load(Ordering::Acquire))
     }
 }
 
 impl Drop for AudioSpectrumWorker {
     fn drop(&mut self) {
         self.set_enabled(false);
+    }
+}
+
+impl Heard {
+    fn rest(&self) {
+        self.active.store(false, Ordering::Release);
+        self.bass.store(0, Ordering::Release);
+        *self.bands.lock().unwrap() = [0.0; SPECTRUM_BANDS];
+    }
+}
+
+/// Lets through only what is deeper than about 150 Hz.
+struct Deep {
+    share: f32,
+    first: f32,
+    second: f32,
+}
+
+impl Deep {
+    fn new(rate: u32) -> Self {
+        Self { share: 1.0 - (-2.0 * PI * 150.0 / rate.max(8000) as f32).exp(), first: 0.0, second: 0.0 }
+    }
+
+    fn next(&mut self, sample: f32) -> f32 {
+        self.first += (sample - self.first) * self.share;
+        self.second += (self.first - self.second) * self.share;
+        self.second
     }
 }
 
@@ -1998,8 +2033,7 @@ impl Drop for MtaComGuard {
 fn wasapi_loop(
     enabled: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
-    active: Arc<AtomicBool>,
-    bands_out: Arc<Mutex<[f32; SPECTRUM_BANDS]>>,
+    heard: Arc<Heard>,
 ) {
     let _com = MtaComGuard::enter();
     let mut ring = [0.0f32; 512];
@@ -2008,20 +2042,19 @@ fn wasapi_loop(
 
     while !stop.load(Ordering::Acquire) {
         if !enabled.load(Ordering::Acquire) {
-            active.store(false, Ordering::Release);
+            heard.active.store(false, Ordering::Release);
             std::thread::sleep(Duration::from_millis(100));
             continue;
         }
         let session_res = run_wasapi_capture_session(
             &enabled,
             &stop,
-            &active,
-            &bands_out,
+            &heard,
             &mut ring,
             &mut ring_pos,
             &mut smoothed,
         );
-        active.store(false, Ordering::Release);
+        heard.rest();
         if stop.load(Ordering::Acquire) {
             break;
         }
@@ -2036,8 +2069,7 @@ fn wasapi_loop(
 fn run_wasapi_capture_session(
     enabled: &AtomicBool,
     stop: &AtomicBool,
-    active: &AtomicBool,
-    bands_out: &Mutex<[f32; SPECTRUM_BANDS]>,
+    heard: &Heard,
     ring: &mut [f32; 512],
     ring_pos: &mut usize,
     smoothed: &mut [f32; SPECTRUM_BANDS],
@@ -2090,10 +2122,12 @@ fn run_wasapi_capture_session(
 
     let mut last_sound = Instant::now() - Duration::from_secs(2);
     let mut last_fft = Instant::now();
+    let mut deep = Deep::new(wf.nSamplesPerSec);
 
     while !stop.load(Ordering::Acquire) && enabled.load(Ordering::Acquire) {
         let mut pkt_frames = unsafe { capture.GetNextPacketSize() }.unwrap_or(0);
         let mut had_signal = false;
+        let (mut power, mut samples_heard) = (0.0f32, 0u32);
 
         while pkt_frames > 0 {
             let mut data: *mut u8 = std::ptr::null_mut();
@@ -2115,6 +2149,8 @@ fn run_wasapi_capture_session(
                     for frame in samples.chunks_exact(channels) {
                         let mono: f32 = frame.iter().copied().sum::<f32>() / (channels as f32);
                         peak = peak.max(mono.abs());
+                        power += deep.next(mono).powi(2);
+                        samples_heard += 1;
                         ring[*ring_pos] = mono;
                         *ring_pos = (*ring_pos + 1) & 511;
                     }
@@ -2128,6 +2164,8 @@ fn run_wasapi_capture_session(
                             .sum::<f32>()
                             / (channels as f32);
                         peak = peak.max(mono.abs());
+                        power += deep.next(mono).powi(2);
+                        samples_heard += 1;
                         ring[*ring_pos] = mono;
                         *ring_pos = (*ring_pos + 1) & 511;
                     }
@@ -2142,7 +2180,13 @@ fn run_wasapi_capture_session(
 
         if had_signal {
             last_sound = Instant::now();
-            active.store(true, Ordering::Release);
+            heard.active.store(true, Ordering::Release);
+        }
+        if samples_heard > 0 {
+            let bass = (power / samples_heard as f32).sqrt();
+            heard.bass.store(bass.to_bits(), Ordering::Release);
+        } else if last_sound.elapsed() > Duration::from_millis(150) {
+            heard.bass.store(0, Ordering::Release);
         }
 
         let is_now_active = last_sound.elapsed() < Duration::from_millis(1200);
@@ -2150,14 +2194,13 @@ fn run_wasapi_capture_session(
             if last_fft.elapsed() >= Duration::from_millis(28) {
                 last_fft = Instant::now();
                 compute_32_bands(ring, *ring_pos, smoothed);
-                *bands_out.lock().unwrap() = *smoothed;
+                *heard.bands.lock().unwrap() = *smoothed;
             }
             std::thread::sleep(Duration::from_millis(22));
         } else {
-            if active.load(Ordering::Acquire) {
-                active.store(false, Ordering::Release);
+            if heard.active.load(Ordering::Acquire) {
                 *smoothed = [0.0; SPECTRUM_BANDS];
-                *bands_out.lock().unwrap() = [0.0; SPECTRUM_BANDS];
+                heard.rest();
             }
             std::thread::sleep(Duration::from_millis(65));
         }

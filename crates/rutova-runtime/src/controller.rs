@@ -269,6 +269,7 @@ pub struct Controller {
     last_ready_at: Option<Instant>,
     hotkeys: GlobalHotkeys,
     mouse_trigger: GlobalMouseTrigger,
+    middle_close: rutova_win::taskbar_extras::MiddleClose,
     radial_capturing: bool,
     foreground_app: String,
     paused_by_app_rule: bool,
@@ -432,6 +433,7 @@ impl Controller {
             last_ready_at: None,
             hotkeys: GlobalHotkeys::new(),
             mouse_trigger: GlobalMouseTrigger::new(),
+            middle_close: Default::default(),
             radial_capturing: false,
             foreground_app: String::new(),
             paused_by_app_rule: false,
@@ -609,6 +611,7 @@ impl Controller {
                 fileio::read_json(&tb_path, fileio::MESSAGE_LIMIT).and_then(|v| TaskbarSettings::parse(&v))
             {
                 self.taskbar_settings = parsed;
+                self.middle_close.set(self.taskbar_settings.middle_click_close);
             }
         }
         let sm_path = self.directory.join("start-menu.json");
@@ -679,7 +682,7 @@ impl Controller {
 
     fn tools_on(&self) -> DesktopTools {
         DesktopTools {
-            taskbar: self.taskbar_settings.enabled,
+            taskbar: self.taskbar_settings.enabled || self.taskbar_settings.middle_click_close,
             start_menu: self.start_menu_settings.enabled,
             live_stats: self.taskbar_hud_settings.enabled,
             app_wheel: self.radial_settings.enabled,
@@ -3919,6 +3922,8 @@ impl Controller {
                 let next = TaskbarSettings::parse(&command.payload)?;
                 let _ = fileio::write_json(&self.directory.join("taskbar.json"), &next.json());
                 self.taskbar_settings = next;
+                self.middle_close.set(self.taskbar_settings.middle_click_close);
+                rutova_win::taskbar_extras::show_clock_seconds(self.taskbar_settings.clock_seconds);
                 self.taskbar.apply(&self.taskbar_settings);
                 self.taskbar_last_eval = Some(Instant::now());
                 self.taskbar_dirty = false;
@@ -5199,7 +5204,8 @@ impl Controller {
             let timeout = deadline
                 .map(|deadline| {
                     let remaining = deadline.saturating_duration_since(Instant::now());
-                    u32::try_from(remaining.as_millis().max(1)).unwrap_or(u32::MAX)
+                    let least = u128::from(!self.radial.is_animating());
+                    u32::try_from(remaining.as_millis().max(least)).unwrap_or(u32::MAX)
                 })
                 .unwrap_or(u32::MAX);
             let taskbar_settled = !self.taskbar_settings.enabled
@@ -5238,7 +5244,7 @@ impl Controller {
             } else {
                 false
             };
-            self.qos.set(if self.needs_rebuild || boot_boost_active {
+            self.qos.set(if self.needs_rebuild || boot_boost_active || self.radial.is_animating() {
                 QosMode::Deadline
             } else {
                 QosMode::Eco
@@ -5283,6 +5289,7 @@ impl Controller {
             pipe.expire();
         }
         self.stop_domain();
+        self.middle_close.set(false);
         self.taskbar_hud.restore();
         self.widgets.restore();
         self.taskbar.restore();
@@ -5852,6 +5859,7 @@ impl Drop for Controller {
         }
         self.hotkeys.unregister();
         self.mouse_trigger.unregister();
+        self.middle_close.set(false);
         self.taskbar_hud.restore();
         self.widgets.restore();
         self.taskbar.restore();

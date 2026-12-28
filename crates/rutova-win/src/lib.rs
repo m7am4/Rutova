@@ -24,6 +24,7 @@ pub mod start_menu;
 pub mod startup_task;
 pub mod strings;
 pub mod taskbar;
+pub mod taskbar_extras;
 pub mod taskbar_hud;
 pub mod telemetry;
 pub mod tray;

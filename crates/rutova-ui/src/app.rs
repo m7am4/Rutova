@@ -212,6 +212,8 @@ const SLD_TB_OPACITY: i32 = 408;
 const CHK_TB_FLOATING: i32 = 416;
 const CHK_TB_HIDE_BORDER: i32 = 417;
 const CHK_TB_MAXIMIZED: i32 = 420;
+const CHK_TB_SECONDS: i32 = 425;
+const CHK_TB_MIDDLE: i32 = 426;
 const LBL_TB_RADIUS: i32 = 422;
 const SLD_TB_RADIUS: i32 = 423;
 
@@ -1307,6 +1309,7 @@ fn control_specs() -> Vec<(Kind, &'static str, i32)> {
         (Kind::Button, "Same on all", layout::SCREEN_MODE_BASE + 1),
         (Kind::Button, "One across all", layout::SCREEN_MODE_BASE + 2),
         (Kind::Button, "[x] Enhance picture", layout::PHOTO_ENHANCE),
+        (Kind::Button, "[ ] Move with music", layout::MUSIC_MOVES),
         (Kind::Button, "Native", FPS_CAP_NATIVE),
         (Kind::Button, "30", FPS_CAP_30),
         (Kind::Button, "60", FPS_CAP_60),
@@ -1418,6 +1421,8 @@ fn control_specs() -> Vec<(Kind, &'static str, i32)> {
         (Kind::Label, "Darkness · 0%", LBL_TB_OPACITY),
         (Kind::Slider, "", SLD_TB_OPACITY),
         (Kind::Button, "[ ] Floating bar", CHK_TB_FLOATING),
+        (Kind::Button, "[ ] Clock seconds", CHK_TB_SECONDS),
+        (Kind::Button, "[ ] Middle click closes apps", CHK_TB_MIDDLE),
         (Kind::Button, "[x] Hide the thin line on top", CHK_TB_HIDE_BORDER),
         (Kind::Button, "[ ] Solid when maximized", CHK_TB_MAXIMIZED),
         (Kind::Label, "Round corners · Auto", LBL_TB_RADIUS),
@@ -1810,6 +1815,8 @@ impl App {
             (CHK_TB_FLOATING, "Floating rounded taskbar shape"),
             (CHK_TB_HIDE_BORDER, "Hide top taskbar hairline"),
             (CHK_TB_MAXIMIZED, "Make taskbar solid when a window is maximized"),
+            (CHK_TB_SECONDS, "Show seconds in the taskbar clock"),
+            (CHK_TB_MIDDLE, "Close an app with the middle mouse button on its taskbar icon"),
             (SLD_TB_RADIUS, "Floating taskbar corner roundness"),
             (CHK_RADIAL_ENABLED, "Enable Radial App Launcher"),
             (BTN_RADIAL_OPEN, "Open Radial App Launcher now"),
@@ -2011,10 +2018,12 @@ impl App {
     fn apply_desktop(&mut self) {
         let retry = !std::mem::take(&mut self.desktop_error).is_empty();
         if retry || self.taskbar != self.applied_taskbar {
+            let (new, old) = (&self.taskbar, &self.applied_taskbar);
+            let extras = (new.clock_seconds, new.middle_click_close) != (old.clock_seconds, old.middle_click_close);
             self.applied_taskbar = self.taskbar.clone();
             self.save_taskbar();
             self.job(
-                if self.taskbar.enabled {
+                if self.taskbar.enabled || extras {
                     "taskbar-config"
                 } else {
                     "taskbar-restore"
@@ -3236,6 +3245,7 @@ impl App {
                 self.taskbar = parsed;
             }
         }
+        self.taskbar.clock_seconds = rutova_win::taskbar_extras::clock_shows_seconds();
         let hud_path = self.directory.join("taskbar-hud.json");
         if hud_path.is_file() {
             if let Ok(parsed) = fileio::read_json(&hud_path, fileio::MESSAGE_LIMIT)
@@ -3563,6 +3573,11 @@ impl App {
         for id in [CHK_TB_HIDE_BORDER, CHK_TB_MAXIMIZED] {
             if let Some(widget) = self.control_mut(id) {
                 widget.enabled = available && tb_on;
+            }
+        }
+        for id in [CHK_TB_SECONDS, CHK_TB_MIDDLE] {
+            if let Some(widget) = self.control_mut(id) {
+                widget.enabled = available && rutova_win::session::windows_build() >= 22000;
             }
         }
         if let Some(widget) = self.control_mut(SLD_TB_OPACITY) {
@@ -4034,6 +4049,10 @@ impl App {
         if let Some(widget) = self.control_mut(layout::PHOTO_ENHANCE) {
             widget.text = format!("[{}] Enhance picture", if enhance { "x" } else { " " });
         }
+        let music = self.settings.music;
+        if let Some(widget) = self.control_mut(layout::MUSIC_MOVES) {
+            widget.text = format!("[{}] Move with music", if music { "x" } else { " " });
+        }
         let muted = self.settings.audio.muted;
         let auto_other = self.settings.audio.auto_mute_other_audio;
         let auto_fs = self.settings.audio.auto_mute_fullscreen;
@@ -4183,6 +4202,14 @@ impl App {
         }
         if let Some(widget) = self.control_mut(CHK_TB_HIDE_BORDER) {
             widget.text = check_text(tb.hide_border, "Hide the thin line on top");
+        }
+        for (id, on, name) in [
+            (CHK_TB_SECONDS, tb.clock_seconds, "Clock seconds"),
+            (CHK_TB_MIDDLE, tb.middle_click_close, "Middle click closes apps"),
+        ] {
+            if let Some(widget) = self.control_mut(id) {
+                widget.text = check_text(on, name);
+            }
         }
         if let Some(widget) = self.control_mut(CHK_TB_MAXIMIZED) {
             widget.text = check_text(tb.maximized_style != "same", "Solid when maximized");
@@ -7900,6 +7927,16 @@ impl App {
             self.repaint();
             return true;
         }
+        if id == layout::MUSIC_MOVES {
+            self.settings.music = !self.settings.music;
+            self.set_controls();
+            self.save();
+            if self.running {
+                self.job("live", false);
+            }
+            self.repaint();
+            return true;
+        }
         if id == layout::PHOTO_ENHANCE {
             self.settings.enhance = !self.settings.enhance;
             self.set_controls();
@@ -8017,9 +8054,20 @@ impl App {
             self.desktop_changed();
             return true;
         }
+        if id == CHK_TB_SECONDS || id == CHK_TB_MIDDLE {
+            if id == CHK_TB_SECONDS {
+                self.taskbar.clock_seconds = !self.taskbar.clock_seconds;
+            } else {
+                self.taskbar.middle_click_close = !self.taskbar.middle_click_close;
+            }
+            self.desktop_changed();
+            return true;
+        }
         if id == BTN_TB_RESTORE {
             self.taskbar = TaskbarSettings {
                 enabled: false,
+                clock_seconds: self.taskbar.clock_seconds,
+                middle_click_close: self.taskbar.middle_click_close,
                 ..TaskbarSettings::default()
             };
             self.desktop_changed();
@@ -11166,6 +11214,7 @@ mod wiring_tests {
             FIT_STRETCH,
             FIT_CENTER,
             layout::PHOTO_ENHANCE,
+            layout::MUSIC_MOVES,
             FPS_CAP_NATIVE,
             FPS_CAP_30,
             FPS_CAP_60,
@@ -11220,6 +11269,8 @@ mod wiring_tests {
             CHK_TB_FLOATING,
             CHK_TB_HIDE_BORDER,
             CHK_TB_MAXIMIZED,
+            CHK_TB_SECONDS,
+            CHK_TB_MIDDLE,
             BTN_DESKTOP_TAB_TB,
             BTN_DESKTOP_TAB_STATS,
             BTN_DESKTOP_TAB_SM,

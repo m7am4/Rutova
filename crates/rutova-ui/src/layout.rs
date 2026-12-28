@@ -239,6 +239,7 @@ pub const SCREEN_BASE: i32 = 700;
 pub const MOST_SCREENS: usize = 8;
 pub const SCREEN_MODE_BASE: i32 = 277;
 pub const PHOTO_ENHANCE: i32 = 270;
+pub const MUSIC_MOVES: i32 = 271;
 const SCREENS_H: f32 = 108.0;
 
 /// The screens as small pictures, placed like they stand on the desk.
@@ -467,7 +468,8 @@ fn adjust(p: &mut Page, w: f32, tab: i32, screens: &[[i32; 4]]) {
         INSPECTOR_TAB_SOUND => {
             p.slider((262, 261), pane, 0.0, FIRST, w, 50.0);
             p.row(&[260, 263, 264], pane, 0.0, FIRST + 58.0, w, 100.0);
-            FIRST + 158.0
+            p.row(&[MUSIC_MOVES], pane, 0.0, FIRST + 166.0, w, 74.0);
+            FIRST + 240.0
         }
         _ => {
             p.card(pane, 0.0, FIRST, w, SCREENS_H);
@@ -534,12 +536,13 @@ fn desktop(p: &mut Page, w: f32, tab: i32) {
             FIRST + 468.0
         }
         _ => {
-            p.row(&[402, 403, 404], pane, 0.0, FIRST, w, 80.0);
-            p.row(&[405, 406, TASKBAR_CUSTOM], pane, 0.0, FIRST + 88.0, w, 80.0);
-            p.slider((407, 408), pane, 0.0, FIRST + 176.0, w, 46.0);
-            p.slider((422, 423), pane, 0.0, FIRST + 230.0, w, 46.0);
-            p.row(&[400, 416, 417, 420], pane, 0.0, FIRST + 284.0, w, 104.0);
-            FIRST + 388.0
+            p.row(&[402, 403, 404], pane, 0.0, FIRST, w, 74.0);
+            p.row(&[405, 406, TASKBAR_CUSTOM], pane, 0.0, FIRST + 82.0, w, 74.0);
+            p.slider((407, 408), pane, 0.0, FIRST + 164.0, w, 40.0);
+            p.slider((422, 423), pane, 0.0, FIRST + 212.0, w, 40.0);
+            p.row(&[400, 416, 417], pane, 0.0, FIRST + 260.0, w, 72.0);
+            p.row(&[420, 425, 426], pane, 0.0, FIRST + 340.0, w, 72.0);
+            FIRST + 412.0
         }
     };
 }

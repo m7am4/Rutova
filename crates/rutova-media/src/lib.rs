@@ -3,6 +3,7 @@
 pub mod audio;
 pub mod capability;
 pub mod d3d;
+pub mod music;
 pub mod preloader;
 pub mod session;
 

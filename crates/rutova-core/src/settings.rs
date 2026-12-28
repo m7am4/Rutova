@@ -373,6 +373,8 @@ pub struct PlaybackSettings {
     pub fps_cap: u32,
     /// Makes photos smaller than the screen larger and clearer:
     pub enhance: bool,
+    /// The wallpaper moves with the sound the computer plays:
+    pub music: bool,
     pub visual: VisualSettings,
     pub behavior: BehaviorSettings,
     pub audio: AudioSettings,
@@ -384,6 +386,7 @@ impl Default for PlaybackSettings {
             rate_milli: 1000,
             fps_cap: 0,
             enhance: true,
+            music: false,
             visual: VisualSettings::default(),
             behavior: BehaviorSettings::default(),
             audio: AudioSettings::default(),
@@ -466,14 +469,20 @@ impl PlaybackSettings {
         if !self.enhance {
             value.set("enhance", false);
         }
+        if self.music {
+            value.set("music", true);
+        }
         value
     }
 
     pub fn parse(value: &Json) -> Result<Self> {
-        keys(value, &["speed", "fps_cap", "enhance", "visual", "behavior", "audio"])?;
+        keys(value, &["speed", "fps_cap", "enhance", "music", "visual", "behavior", "audio"])?;
         let mut settings = PlaybackSettings::default();
         if let Some(enhance) = value.get("enhance") {
             settings.enhance = enhance.as_bool().ok_or_else(|| crate::Error::new("invalid enhance"))?;
+        }
+        if let Some(music) = value.get("music") {
+            settings.music = music.as_bool().ok_or_else(|| crate::Error::new("invalid music"))?;
         }
         if let Some(speed) = value.get("speed") {
             let speed = speed
@@ -728,5 +737,13 @@ mod tests {
         settings.enhance = false;
         assert!(!PlaybackSettings::parse(&settings.json()).unwrap().enhance);
         assert!(PlaybackSettings::parse(&Json::object()).unwrap().enhance);
+    }
+
+    #[test]
+    fn moving_with_music_is_off_until_turned_on() {
+        let mut settings = PlaybackSettings::default();
+        assert!(!settings.music && settings.json().get("music").is_none());
+        settings.music = true;
+        assert!(PlaybackSettings::parse(&settings.json()).unwrap().music);
     }
 }

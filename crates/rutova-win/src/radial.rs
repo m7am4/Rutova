@@ -33,7 +33,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dwm::{
-    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+    DwmFlush, DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -526,6 +526,7 @@ fn work_area_at_point(pt: POINT) -> RECT {
     }
 }
 
+/// The wheel draws once for every picture of the screen, and 60 times a second to save power.
 fn adaptive_frame_interval(settings: &RadialSettings) -> Duration {
     if settings.anim_speed == "instant" {
         return Duration::from_millis(16);
@@ -535,9 +536,9 @@ fn adaptive_frame_interval(settings: &RadialSettings) -> Duration {
         .map(|n| n.get())
         .unwrap_or(4);
     if saver || ac_dc == 1 || cores <= 4 {
-        Duration::from_micros(16_666)
+        Duration::from_micros(15_000)
     } else {
-        Duration::from_micros(8_333)
+        Duration::ZERO
     }
 }
 
@@ -1364,6 +1365,10 @@ impl RadialOverlay {
         self.canvas.release_surface_caches();
     }
 
+    pub fn is_animating(&self) -> bool {
+        self.next_frame_deadline().is_some()
+    }
+
     pub fn next_frame_deadline(&self) -> Option<Instant> {
         let sim = self.sim.as_ref()?;
         if !sim.settled || sim.closing || sim.ripple.is_some() {
@@ -1661,6 +1666,11 @@ impl RadialOverlay {
         sim.last_draw = now;
 
         self.render_wheel_frame(dwell_progress);
+        if self.is_animating() {
+            unsafe {
+                let _ = DwmFlush();
+            }
+        }
         open_ui_requested
     }
 

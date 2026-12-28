@@ -1,6 +1,7 @@
 //! D3D11 device domains and the 3-tier presentation pipeline:
 
 use crate::capability;
+use crate::music::{Place, Placed};
 use rutova_core::adaptive::{classify_hardware, HardwareFacts, HardwareTier};
 use rutova_core::settings::VisualSettings;
 use rutova_core::traits::ResourceIdentity;
@@ -21,8 +22,8 @@ use windows::Win32::Graphics::Direct3D::{
 use windows::Win32::Graphics::Direct3D10::ID3D10Multithread;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::DirectComposition::{
-    IDCompositionDevice, IDCompositionScaleTransform, IDCompositionTarget, IDCompositionTransform,
-    IDCompositionVisual, COMPOSITIONOBJECT_READ, COMPOSITIONOBJECT_WRITE,
+    IDCompositionDevice, IDCompositionMatrixTransform, IDCompositionTarget, IDCompositionTransform,
+    IDCompositionVisual, DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR, COMPOSITIONOBJECT_READ, COMPOSITIONOBJECT_WRITE,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_UNSPECIFIED, DXGI_COLOR_SPACE_TYPE,
@@ -1339,8 +1340,62 @@ struct DCompState {
     target: IDCompositionTarget,
     _visual: IDCompositionVisual,
     _surface: windows::core::IUnknown,
-    _surface_handle: OwnedHandle,
-    scale: IDCompositionScaleTransform,
+    _surface_handle: Option<OwnedHandle>,
+    transform: IDCompositionMatrixTransform,
+}
+
+/// Puts a picture surface on a window, stretched over all of it.
+fn show_on_window(
+    device: IDCompositionDevice,
+    window: HWND,
+    surface: windows::core::IUnknown,
+    handle: Option<OwnedHandle>,
+) -> Result<DCompState> {
+    unsafe {
+        let target = hr(device.CreateTargetForHwnd(window, true), "dcomp target")?;
+        let visual = hr(device.CreateVisual(), "dcomp visual")?;
+        let transform = hr(device.CreateMatrixTransform(), "dcomp transform")?;
+        if let Ok(transform) = transform.cast::<IDCompositionTransform>() {
+            hr(visual.SetTransform(&transform), "dcomp transform")?;
+        }
+        let _ = visual.SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR);
+        hr(visual.SetContent(&surface), "dcomp content")?;
+        hr(target.SetRoot(&visual), "dcomp root")?;
+        Ok(DCompState { device, target, _visual: visual, _surface: surface, _surface_handle: handle, transform })
+    }
+}
+
+/// The same picture as on a window, but one that can move by itself.
+fn create_moving_swapchain(
+    domain: &AdapterDomain,
+    factory: &IDXGIFactory2,
+    window: HWND,
+    width: u32,
+    height: u32,
+) -> Result<(IDXGISwapChain1, DXGI_SWAP_CHAIN_FLAG, DCompState)> {
+    let flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+    let desc = DXGI_SWAP_CHAIN_DESC1 {
+        Width: width,
+        Height: height,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        BufferCount: 2,
+        Scaling: DXGI_SCALING_STRETCH,
+        SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+        AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+        Flags: flags.0 as u32,
+        ..Default::default()
+    };
+    let swap = hr(
+        unsafe { factory.CreateSwapChainForComposition(&domain.device, &desc, None) },
+        "moving swapchain",
+    )?;
+    let dxgi = hr(domain.device.cast::<IDXGIDevice>(), "dxgi device")?;
+    let device = hr(dcomp_create_device(&dxgi), "dcomp device")?;
+    let surface = hr(swap.cast(), "moving surface")?;
+    let shown = show_on_window(device, window, surface, None)?;
+    Ok((swap, flags, shown))
 }
 
 enum SwapChainVariant {
@@ -1415,22 +1470,13 @@ fn create_dcomp_nv12_swapchain(
     factory: &IDXGIFactory2,
     window: HWND,
     swap_size: (u32, u32),
-    win_size: (u32, u32),
     color_space: DXGI_COLOR_SPACE_TYPE,
 ) -> Result<(IDXGISwapChain1, DXGI_SWAP_CHAIN_FLAG, DCompState)> {
-    let (swap_w, swap_h) = swap_size;
-    let (win_w, win_h) = win_size;
     let dxgi_device: IDXGIDevice = domain
         .device
         .cast()
         .map_err(|e| Error::new(format!("dxgi device HRESULT={}", e.code().0 as u32)))?;
     let dcomp: IDCompositionDevice = hr(dcomp_create_device(&dxgi_device), "dcomp device")?;
-    let target = hr(
-        unsafe { dcomp.CreateTargetForHwnd(window, true) },
-        "dcomp target",
-    )?;
-    let visual = hr(unsafe { dcomp.CreateVisual() }, "dcomp visual")?;
-    let scale = hr(unsafe { dcomp.CreateScaleTransform() }, "dcomp scale")?;
     let device_unknown: windows::core::IUnknown = domain
         .device
         .cast()
@@ -1456,28 +1502,8 @@ fn create_dcomp_nv12_swapchain(
         unsafe { dcomp.CreateSurfaceFromHandle(surface_handle.get()) },
         "dcomp surface from handle",
     )?;
-    unsafe {
-        let _ = scale.SetScaleX2(win_w as f32 / swap_w as f32);
-        let _ = scale.SetScaleY2(win_h as f32 / swap_h as f32);
-        if let Ok(t) = scale.cast::<IDCompositionTransform>() {
-            let _ = visual.SetTransform(&t);
-        }
-    }
-    hr(unsafe { visual.SetContent(&surface) }, "dcomp content")?;
-    hr(unsafe { target.SetRoot(&visual) }, "dcomp root")?;
-    hr(unsafe { dcomp.Commit() }, "dcomp commit")?;
-    Ok((
-        swap,
-        chosen_flags,
-        DCompState {
-            device: dcomp,
-            target,
-            _visual: visual,
-            _surface: surface,
-            _surface_handle: surface_handle,
-            scale,
-        },
-    ))
+    let shown = show_on_window(dcomp, window, surface, Some(surface_handle))?;
+    Ok((swap, chosen_flags, shown))
 }
 
 fn yuv_color_space(format: &VideoFormat) -> DXGI_COLOR_SPACE_TYPE {
@@ -1503,6 +1529,9 @@ pub struct VideoPresenter {
     pub capacity: Option<OwnedHandle>,
     pub backbuffer: Option<ID3D11Texture2D>,
     dcomp: Option<DCompState>,
+    music: bool,
+    moving: bool,
+    place: Place,
     dcomp_box: D3D11_BOX,
     shader: Option<ShaderPipeline>,
     rtv: Option<ID3D11RenderTargetView>,
@@ -1587,6 +1616,9 @@ impl VideoPresenter {
             capacity: None,
             backbuffer: None,
             dcomp: None,
+            music: false,
+            moving: false,
+            place: Place::default(),
             dcomp_box: D3D11_BOX::default(),
             shader: None,
             rtv: None,
@@ -2111,6 +2143,8 @@ impl VideoPresenter {
 
     fn release_swapchain(&mut self) {
         self.clear_backend_views();
+        *self.place.lock().unwrap() = None;
+        self.moving = false;
         if let Some(dcomp) = self.dcomp.take() {
             unsafe {
                 let _ = dcomp.target.SetRoot(None);
@@ -2141,7 +2175,7 @@ impl VideoPresenter {
     }
 
     fn setup_hwnd_swapchain(&mut self, target_w: u32, target_h: u32) -> Result<()> {
-        let need_rebuild = self.dcomp.is_some() || self.swap.is_none();
+        let need_rebuild = self.swap.is_none() || self.dcomp.is_some() != self.music || self.moving != self.music;
         if need_rebuild {
             self.release_swapchain();
             let factory = self.dxgi_factory()?;
@@ -2149,14 +2183,20 @@ impl VideoPresenter {
                 self.domain.device.cast().map_err(|e| {
                     Error::new(format!("host swapchain HRESULT={}", e.code().0 as u32))
                 })?;
-            let (swap, effect, flags) = create_hwnd_swapchain(
-                &factory,
-                &device_unknown,
-                self.window,
-                target_w,
-                target_h,
-            )?;
-            let _ = unsafe { factory.MakeWindowAssociation(self.window, DXGI_MWA_NO_ALT_ENTER) };
+            let moving = self
+                .music
+                .then(|| create_moving_swapchain(&self.domain, &factory, self.window, target_w, target_h).ok())
+                .flatten();
+            let (swap, effect, flags) = if let Some((swap, flags, dcomp)) = moving {
+                self.dcomp = Some(dcomp);
+                self.moving = true;
+                (swap, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, flags)
+            } else {
+                self.music = false;
+                let made = create_hwnd_swapchain(&factory, &device_unknown, self.window, target_w, target_h)?;
+                let _ = unsafe { factory.MakeWindowAssociation(self.window, DXGI_MWA_NO_ALT_ENTER) };
+                made
+            };
             let (lat, cap) = Self::extract_waitable(&swap, flags);
             self.swap = Some(swap);
             self.swap_effect = effect;
@@ -2198,7 +2238,41 @@ impl VideoPresenter {
         let backbuffer: ID3D11Texture2D =
             hr(unsafe { swap.GetBuffer(0) }, "BGRA backbuffer")?;
         self.backbuffer = Some(backbuffer);
+        self.place_picture();
         Ok(())
+    }
+
+    /// Stretches the picture over its window and hands it to the music.
+    fn place_picture(&self) {
+        let Some(dcomp) = &self.dcomp else { return };
+        let size = (self.width as f32, self.height as f32);
+        let placed = Placed {
+            device: dcomp.device.clone(),
+            transform: dcomp.transform.clone(),
+            scale: (size.0 / self.swap_width.max(1) as f32, size.1 / self.swap_height.max(1) as f32),
+            size,
+        };
+        let mut place = self.place.lock().unwrap();
+        placed.zoom(1.0);
+        *place = Some(placed);
+    }
+
+    pub fn set_music(&mut self, on: bool) {
+        if self.music == on {
+            return;
+        }
+        self.music = on;
+        if self.last_format.width == 0 || self.last_format.height == 0 {
+            return;
+        }
+        if self.backend != PresentBackend::DirectCompNv12 {
+            let _ = self.reconfigure_backend();
+        }
+    }
+
+    /// Where the music may move the picture, if it should.
+    pub fn moves(&self) -> Option<&Place> {
+        (self.music && self.dcomp.is_some()).then_some(&self.place)
     }
 
     fn prepare_dcomp(&mut self, format: &VideoFormat) -> Result<()> {
@@ -2216,13 +2290,7 @@ impl VideoPresenter {
             {
                 let _ = unsafe { swap3.SetColorSpace1(color_space) };
             }
-            if let Some(dcomp) = &self.dcomp {
-                unsafe {
-                    let _ = dcomp.scale.SetScaleX2(self.width as f32 / copy_w as f32);
-                    let _ = dcomp.scale.SetScaleY2(self.height as f32 / copy_h as f32);
-                    let _ = dcomp.device.Commit();
-                }
-            }
+            self.place_picture();
             self.dcomp_box = dbox;
             self.active_filters = 0;
             return Ok(());
@@ -2235,7 +2303,6 @@ impl VideoPresenter {
             &factory,
             self.window,
             (copy_w, copy_h),
-            (self.width, self.height),
             color_space,
         )?;
         let (lat, cap) = Self::extract_waitable(&swap, flags);
@@ -2252,6 +2319,7 @@ impl VideoPresenter {
         self.dcomp_box = dbox;
         self.swap_width = copy_w;
         self.swap_height = copy_h;
+        self.place_picture();
         self.backend = PresentBackend::DirectCompNv12;
         self.rotation_supported = true;
         self.filter_mask = 0x1F;
@@ -4662,6 +4730,72 @@ mod enhance_tests {
             let _ = DestroyWindow(window);
         }
         Some((pixels, w, h))
+    }
+
+    /// A dark picture with a light square in its middle, as Windows shows it.
+    #[test]
+    #[ignore = "shows a small window behind the others for a moment"]
+    fn live_a_moving_picture_grows_from_its_middle() {
+        use windows::Win32::Graphics::Gdi::*;
+        use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let factory: windows::Win32::Graphics::Dxgi::IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.unwrap();
+        let adapter = unsafe { factory.EnumAdapters1(0) }.unwrap();
+        let domain = Arc::new(AdapterDomain::new(adapter, ResourceIdentity { id: 1, generation: 1 }).unwrap());
+        let window = unsafe {
+            CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, windows::core::w!("STATIC"), None, WS_POPUP, 0, 0, 400, 200, None, None, None, None)
+        }
+        .unwrap();
+        let _ = unsafe { SetWindowPos(window, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_SHOWWINDOW) };
+        let mut picture = vec![40u8; 400 * 200 * 4];
+        for y in 50..150 {
+            for x in 100..300 {
+                picture[(y * 400 + x) * 4..][..4].fill(230);
+            }
+        }
+        let shown = || unsafe {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            let screen = GetDC(None);
+            let memory = CreateCompatibleDC(Some(screen));
+            let bitmap = CreateCompatibleBitmap(screen, 400, 200);
+            let old = SelectObject(memory, bitmap.into());
+            assert!(PrintWindow(window, memory, PRINT_WINDOW_FLAGS(2)).as_bool());
+            let row: Vec<u32> = (0..400).map(|x| GetPixel(memory, x, 100).0 & 0xFF).collect();
+            SelectObject(memory, old);
+            let _ = DeleteObject(bitmap.into());
+            let _ = DeleteDC(memory);
+            ReleaseDC(None, screen);
+            let left = row.iter().position(|v| *v > 135).unwrap_or(0) as i32;
+            let right = row.iter().rposition(|v| *v > 135).unwrap_or(0) as i32;
+            (left, right + 1)
+        };
+        let format = VideoFormat {
+            width: 400,
+            height: 200,
+            rate: 30,
+            denominator: 1,
+            is_bgra: true,
+            source: RECT { left: 0, top: 0, right: 400, bottom: 200 },
+            ..Default::default()
+        };
+        let mut presenter = VideoPresenter::new(domain, window).unwrap();
+        presenter.prepare(&format, "fill").unwrap();
+        let mut results = Vec::new();
+        for music in [false, true, false] {
+            presenter.set_music(music);
+            presenter.render_bgra(&picture, 400, 200, 1600, 0).unwrap();
+            unsafe { presenter.swap.as_ref().unwrap().Present(1, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0)) }.unwrap();
+            assert_eq!(presenter.moves().is_some(), music);
+            results.push(shown());
+            if let Some(place) = presenter.moves() {
+                place.lock().unwrap().as_ref().unwrap().zoom(1.2);
+                results.push(shown());
+            }
+        }
+        println!("{results:?}");
+        drop(presenter);
+        let _ = unsafe { DestroyWindow(window) };
+        assert_eq!(results, [(100, 300), (100, 300), (80, 320), (100, 300)]);
     }
 
     fn grey(w: u32, h: u32, at: impl Fn(u32) -> u8) -> Vec<u8> {

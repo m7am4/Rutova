@@ -1568,6 +1568,45 @@ pub(crate) fn win32_floating_params(
     }
 }
 
+/// Edge of the screen that a taskbar sits on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BarEdge {
+    Bottom,
+    Top,
+    Side,
+}
+
+pub(crate) fn bar_edge(bar: &RECT, screen: &RECT) -> BarEdge {
+    if bar.bottom - bar.top > bar.right - bar.left {
+        BarEdge::Side
+    } else if bar.top + bar.bottom < screen.top + screen.bottom {
+        BarEdge::Top
+    } else {
+        BarEdge::Bottom
+    }
+}
+
+fn edge_of(bar: &TaskbarWindow) -> BarEdge {
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetMonitorInfoW(bar.monitor, &mut info) }.as_bool() {
+        bar_edge(&bar.rect, &info.rcMonitor)
+    } else {
+        BarEdge::Bottom
+    }
+}
+
+/// Shapes made for a bar along the bottom don't fit the other edges.
+fn style_for_edge(style: &str, edge: BarEdge) -> &str {
+    match (edge, style) {
+        (BarEdge::Side, "pill" | "islands" | "shelf" | "dock" | "prism" | "tiles") => "clear",
+        (BarEdge::Top, "shelf" | "dock") => "pill",
+        _ => style,
+    }
+}
+
 fn win11_swca_style(fallback_win32: bool, tap_attached: bool, primary_style: &str) -> &str {
     if fallback_win32 {
         primary_style
@@ -1690,7 +1729,13 @@ impl TaskbarController {
                     .enumerate()
                     .any(|(i, bar)| !bar_fullscreen[i] && monitor_has_maximized(bar.monitor, own_pid))
             };
-            primary_style = effective_style(settings, any_maximized, false, build).to_string();
+            let edge = bars
+                .iter()
+                .map(edge_of)
+                .find(|edge| *edge != BarEdge::Bottom)
+                .unwrap_or(BarEdge::Bottom);
+            let wanted = effective_style(settings, any_maximized, false, build);
+            primary_style = style_for_edge(wanted, edge).to_string();
 
             let is_opaque = primary_style == "opaque";
             let tint_rgb = if is_opaque {
@@ -1712,7 +1757,7 @@ impl TaskbarController {
             };
             let tint_argb = taskbar_tint_argb(tint_rgb, settings.opacity, &primary_style);
             let tap_floating =
-                settings.floating && primary_style == "clear" && !is_opaque;
+                settings.floating && primary_style == "clear" && !is_opaque && edge != BarEdge::Side;
             let tap_hide_border = (settings.hide_border || primary_style != "clear") && !is_opaque;
             let cfg = TapConfigParams {
                 enabled: primary_style != "normal",
@@ -2201,6 +2246,22 @@ mod tests {
         if let Some(first) = bars.first() {
             assert!(dpi_for_window(first.hwnd) >= 96);
         }
+    }
+
+    #[test]
+    fn styles_fit_every_edge_of_the_screen() {
+        let rect = |left, top, right, bottom| RECT { left, top, right, bottom };
+        let screen = rect(1920, 0, 3840, 1080);
+        assert_eq!(bar_edge(&rect(1920, 1032, 3840, 1080), &screen), BarEdge::Bottom);
+        assert_eq!(bar_edge(&rect(1920, 0, 3840, 48), &screen), BarEdge::Top);
+        assert_eq!(bar_edge(&rect(1920, 0, 1984, 1080), &screen), BarEdge::Side);
+        assert_eq!(bar_edge(&rect(3776, 0, 3840, 1080), &screen), BarEdge::Side);
+        for style in ["clear", "pill", "islands", "shelf", "prism", "opaque", "normal"] {
+            assert_eq!(style_for_edge(style, BarEdge::Bottom), style);
+        }
+        assert_eq!(style_for_edge("islands", BarEdge::Side), "clear");
+        assert_eq!(style_for_edge("opaque", BarEdge::Side), "opaque");
+        assert_eq!(style_for_edge("shelf", BarEdge::Top), "pill");
     }
 
     #[test]

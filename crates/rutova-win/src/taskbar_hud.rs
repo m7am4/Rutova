@@ -848,11 +848,12 @@ impl TaskbarHudController {
             let key = bar.hwnd.0 as isize;
             let bar_w = bar.rect.right - bar.rect.left;
             let bar_h = bar.rect.bottom - bar.rect.top;
+            let on_side = bar_h > bar_w && bar_w >= 32;
             let is_horizontal = bar_w >= bar_h && bar_h >= 24;
             let auto_hidden = taskbar_is_auto_hidden(bar.monitor, &bar.rect);
             let is_fs = monitor_has_fullscreen(bar.hwnd, bar.monitor, own_pid);
 
-            if !is_horizontal || auto_hidden || is_fs {
+            if !(is_horizontal || on_side) || auto_hidden || is_fs {
                 if let Some(win) = self.windows.get_mut(&key) {
                     if win.visible && !win.hwnd.0.is_null() {
                         unsafe {
@@ -905,7 +906,22 @@ impl TaskbarHudController {
             } else {
                 None
             };
-            let Some(placement) = solve_hud_placement(
+            let stack = on_side
+                .then(|| {
+                    let tray = tray_rect(bar.hwnd).map(|t| (t.top - bar.rect.top) as f32 / scale);
+                    solve_stack(bar_h_dip, tray, cells.len())
+                })
+                .flatten();
+            let beside = if on_side {
+                stack.map(|(_, _, count)| HudPlacement {
+                    x_dip: 0.0,
+                    w_dip: bar_w_dip,
+                    visible_cell_count: count,
+                    col_widths: vec![bar_w_dip; count],
+                    tight: true,
+                })
+            } else {
+                solve_hud_placement(
                 key,
                 bar.is_primary,
                 bar_w_dip,
@@ -918,7 +934,9 @@ impl TaskbarHudController {
                 tray_left_win32_dip,
                 &normal_col_widths,
                 &tight_col_widths,
-            ) else {
+                )
+            };
+            let Some(placement) = beside else {
                 if let Some(win) = self.windows.get_mut(&key) {
                     if win.visible && !win.hwnd.0.is_null() {
                         unsafe {
@@ -931,7 +949,8 @@ impl TaskbarHudController {
                 }
                 continue;
             };
-            let x_dip = if mirrored {
+            let (pad_top_dip, hud_h_dip) = stack.map_or((pad_top_dip, hud_h_dip), |(y, h, _)| (y, h));
+            let x_dip = if mirrored && !on_side {
                 bar_w_dip - placement.x_dip - placement.w_dip
             } else {
                 placement.x_dip
@@ -1007,7 +1026,8 @@ impl TaskbarHudController {
                 if let Some(dib) = &entry.dib {
                     let render_w_dip = hud_w_px as f32 / scale;
                     let render_h_dip = hud_h_px as f32 / scale;
-                    draw_hud_scene(
+                    let draw = if on_side { draw_stack_scene } else { draw_hud_scene };
+                    draw(
                         &mut self.canvas,
                         dib,
                         scale,
@@ -1209,6 +1229,19 @@ fn match_live_bar_bounds(
         .iter()
         .filter(|b| (b.bar_width_dip - bar_w_dip).abs() <= 4.0)
         .min_by(|a, b| a.content_left_dip.total_cmp(&b.content_left_dip))
+}
+
+const STACK_CELL: f32 = 32.0;
+
+/// Stats on a taskbar at the side: top, height and number of cells, right above the tray.
+fn solve_stack(bar_h: f32, tray_top: Option<f32>, cells: usize) -> Option<(f32, f32, usize)> {
+    let floor = tray_top
+        .filter(|top| *top > bar_h * 0.4 && *top < bar_h)
+        .unwrap_or(bar_h - 230.0);
+    let count = cells.min((bar_h * 0.3 / STACK_CELL) as usize);
+    let height = count as f32 * STACK_CELL;
+    let top = floor - 8.0 - height;
+    (count > 0 && top > bar_h * 0.3).then_some((top, height, count))
 }
 
 /// Right-to-left Windows puts the clock and tray icons on the left.
@@ -1556,6 +1589,40 @@ fn draw_hud_scene(
     canvas.end();
 }
 
+/// The same numbers one above the other, for a taskbar at the side.
+#[allow(clippy::too_many_arguments)]
+fn draw_stack_scene(
+    canvas: &mut PremulHudCanvas,
+    dib: &LayeredDib,
+    scale: f32,
+    w: f32,
+    _h: f32,
+    cells: &[HudMetricCell],
+    _col_widths: &[f32],
+    style: &str,
+    _ctx: &HudTaskbarContext,
+    _compact: bool,
+    _tight: bool,
+    light_theme: bool,
+) {
+    if !canvas.begin(dib, scale) {
+        return;
+    }
+    let light = light_theme && matches!(style, "normal" | "opaque");
+    let (name, plain, shadow) = if light { (0x4E5866, 0x161B22, 0.0) } else { (0xE4E4E4, 0xFFFFFF, 0.68) };
+    for (index, cell) in cells.iter().enumerate() {
+        let y = index as f32 * STACK_CELL;
+        let value = match cell.load_ratio {
+            load if load >= 0.92 => if light { 0xC62828 } else { 0xFF7575 },
+            load if load >= 0.80 => if light { 0xB26A00 } else { 0xFFC466 },
+            _ => plain,
+        };
+        canvas.label(&cell.label, 0.0, y + 1.0, w, 13.0, 8.6, name, 0.9, 1, shadow);
+        canvas.label(&cell.value, 0.0, y + 14.0, w, 16.0, 11.0, value, 0.98, 2, shadow);
+    }
+    canvas.end();
+}
+
 fn read_searchbox_taskbar_mode(build: u32) -> u32 {
     let subkey = to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Search");
     let value = to_wide("SearchboxTaskbarMode");
@@ -1776,6 +1843,18 @@ mod tests {
             p.x_dip + p.w_dip
         );
         assert!(p.visible_cell_count >= 2 && p.visible_cell_count < 5);
+    }
+
+    #[test]
+    fn stats_stack_above_the_tray_on_a_side_taskbar() {
+        let (top, height, count) = solve_stack(1080.0, Some(860.0), 5).unwrap();
+        assert_eq!((count, height), (5, 160.0));
+        assert!(top + height <= 860.0 && top > 500.0);
+        let (top, height, _) = solve_stack(1080.0, Some(0.0), 3).unwrap();
+        assert!(top + height <= 850.0);
+        assert_eq!(solve_stack(720.0, None, 9).unwrap().2, 6);
+        assert_eq!(solve_stack(300.0, None, 3), None);
+        assert_eq!(solve_stack(1080.0, None, 0), None);
     }
 
     #[test]

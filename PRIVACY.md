@@ -6,6 +6,8 @@ Policies inspect window identities, geometry, visibility and foreground state; t
 
 **Updates.** Rutova asks github.com about once an hour, and when you open the app, whether there is a newer version. It sends nothing about you or your settings. The new installer is downloaded only when you press **Update now**, and it starts only if it is exactly the file that the release lists.
 
+**Move with music.** While this switch is on and the wallpaper can be seen, Rutova listens to the sound your PC plays, only to measure how strong the beat is. It does not use the microphone, and it neither keeps nor sends any sound.
+
 **Clipboard history (search bar).** What you copy is kept on this PC for the time you pick on the Search page (three months at first), or not at all when you pick **Off**. The files `clipboard.dat` and `clips` in `%LOCALAPPDATA%\Rutova` are locked with your Windows account. Copies that an app marks as private, and copies from known password managers, are never kept. **Keep Nothing from** in the action menu leaves out any other app, and **Delete All** removes everything. Nothing is uploaded.
 
 **File search (search bar).** To find files, the search bar keeps a list of the names, places and change times of your files in `%LOCALAPPDATA%\Rutova\files.dat`. It covers your own folder at first; the Search page changes that to the whole PC or turns it off, which deletes the list. It never lists what is in a file; it only reads `.gitignore` files, to leave out folders that programs make again. The preview reads only the file you picked, and keeps nothing of it. Nothing is sent anywhere.

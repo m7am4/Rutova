@@ -1549,6 +1549,7 @@ struct MediaOwner {
     qos: ThreadQos,
     audio: crate::audio::AudioController,
     audio_domain: Option<usize>,
+    music: crate::music::Mover,
     fps_cap: u32,
     adaptive: AdaptiveDirective,
     initial_info: bool,
@@ -1576,6 +1577,7 @@ impl MediaOwner {
             qos: ThreadQos::new(),
             audio,
             audio_domain: None,
+            music: Default::default(),
             fps_cap,
             adaptive,
             initial_info: true,
@@ -1586,6 +1588,7 @@ impl MediaOwner {
 
     fn finish(&mut self) {
         self.audio.stop_worker();
+        self.music.sync(&[]);
         self.presenters.clear();
         self.domains.clear();
         self.timer = None;
@@ -1738,6 +1741,7 @@ impl MediaOwner {
                 .presentation_waiting
                 .store(blocked, Ordering::Relaxed);
             self.shared.counters.active.store(active, Ordering::Relaxed);
+            self.follow_music();
             self.shared.counters.due.store(due, Ordering::Relaxed);
             if let Some(pts) = primary_video_pts {
                 self.audio.sync_position(pts);
@@ -2068,6 +2072,7 @@ impl MediaOwner {
         };
         native.visual(&asset.settings.visual);
         native.set_enhance(asset.settings.enhance, self.adaptive.media_eco_qos);
+        native.set_music(asset.settings.music);
         native.set_render_scale(
             self.adaptive.render_scale_pct,
             self.adaptive.max_swapchain_size,
@@ -2666,8 +2671,14 @@ impl MediaOwner {
                 } else {
                     self.domains[index].assignment.settings.enhance
                 };
+                let mut music = if self.domains[index].assignment.path.is_empty() {
+                    common.music
+                } else {
+                    self.domains[index].assignment.settings.music
+                };
                 for request in &requests {
                     if request.output == presenter.output.identity {
+                        music = request.settings.music;
                         visual = request.settings.visual;
                         enhance = request.settings.enhance;
                     }
@@ -2675,6 +2686,7 @@ impl MediaOwner {
                 if let Some(native) = presenter.native.as_mut() {
                     native.visual(&visual);
                     native.set_enhance(enhance, self.adaptive.media_eco_qos);
+                    native.set_music(music);
                 }
                 if is_settled_image {
                     reblit_presenters.push(p_idx);
@@ -2694,6 +2706,19 @@ impl MediaOwner {
         self.fps_cap = common.fps_cap;
         self.audio.set_settings(&common.audio, common_rate);
         self.update_info();
+    }
+
+    /// Only wallpapers that can be seen move, and none on battery.
+    fn follow_music(&mut self) {
+        let saving = self.adaptive.media_eco_qos;
+        let dispatch = &self.dispatch;
+        let places: Vec<_> = self
+            .presenters
+            .iter()
+            .filter(|p| !saving && !p.retired && dispatch.find(p.identity).is_some_and(|state| state.eligible))
+            .filter_map(|p| p.native.as_ref()?.moves())
+            .collect();
+        self.music.sync(&places);
     }
 
     fn reblit_image_presenter(&mut self, p_idx: usize) {
@@ -3120,6 +3145,7 @@ impl MediaOwner {
                 };
                 native.visual(&item.req.assignment.settings.visual);
                 native.set_enhance(item.req.assignment.settings.enhance, self.adaptive.media_eco_qos);
+                native.set_music(item.req.assignment.settings.music);
                 native.set_render_scale(
                     self.adaptive.render_scale_pct,
                     self.adaptive.max_swapchain_size,
