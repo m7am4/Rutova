@@ -34,7 +34,7 @@ For Windows 10 and 11, 64-bit.
 1. Open the [newest release](https://github.com/m7am4/Rutova/releases/latest).
 2. Download **Rutova-Setup.exe** and run it.
 
-When there is a newer version, a **New update** button shows at the bottom left of the app. Your settings are kept.
+When there is a newer version, a **New update** button shows at the bottom left of the app. Press it and Rutova updates itself. Your settings are kept.
 
 The installer isn't signed, so Windows may show a warning before it opens.
 
