@@ -1,0 +1,6 @@
+/target/
+/dist/
+*.obj
+*.pdb
+Rutova-*-Setup.exe
+Rutova-*-windows-x64.zip

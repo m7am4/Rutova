@@ -1,0 +1,39 @@
+Rutova License
+
+Copyright (c) 2026 m7am4 (https://github.com/m7am4). All rights reserved.
+
+1. What this covers
+   "Rutova" here means the code, design, look, logo, pictures, video and texts
+   that m7am4 added to or changed in this project.
+   It does not cover the parts listed in section 5.
+
+2. What you may do
+   - Read the source code on GitHub, to learn how it works and to check that it
+     is safe.
+   - Install and use the official releases of Rutova on your own computers, for
+     free.
+   - Fork the project on GitHub, as GitHub's Terms of Service allow, to suggest
+     a change to it.
+
+3. What you may not do without written permission from m7am4
+   - Copy the code or the design, in whole or in part, into another project.
+   - Publish, share, sell or rent Rutova or a changed version of it.
+   - Publish it under another name, or say that you made it.
+   - Use the name "Rutova" or its logo for something else.
+   - Remove this license or any copyright notice.
+
+4. Changes you send
+   If you send a change to this project, you keep your copyright, and you allow
+   m7am4 to use, change and publish that change as a part of Rutova.
+
+5. Parts that belong to others
+   Rutova contains parts of an earlier app by another author, used with
+   permission. This license gives no rights to them.
+   Other parts made by others keep their own licenses. See
+   packaging/rust/THIRD_PARTY_NOTICES.md.
+
+6. No warranty
+   Rutova is provided "as is", without warranty of any kind. As far as the law
+   allows, m7am4 is not liable for any damage that comes from using it.
+
+To ask for permission, open an issue at https://github.com/m7am4/Rutova/issues

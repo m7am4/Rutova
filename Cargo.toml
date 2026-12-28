@@ -1,0 +1,39 @@
+[workspace]
+resolver = "2"
+exclude = ["linux"]
+members = [
+    "crates/rutova-core",
+    "crates/rutova-draw",
+    "crates/rutova-win",
+    "crates/rutova-media",
+    "crates/rutova-runtime",
+    "crates/rutova-search",
+    "crates/rutova-taskbar-tap",
+    "crates/rutova-ui",
+]
+
+[workspace.package]
+version = "3.0.3"
+edition = "2021"
+rust-version = "1.85"
+
+[workspace.dependencies]
+rutova-core = { path = "crates/rutova-core" }
+rutova-draw = { path = "crates/rutova-draw" }
+rutova-win = { path = "crates/rutova-win" }
+rutova-media = { path = "crates/rutova-media" }
+windows = { version = "0.62.2", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo"
+
+[profile.release.package."*"]
+opt-level = 3
+
+[workspace.lints.clippy]
+field_reassign_with_default = "allow"
+needless_range_loop = "allow"
