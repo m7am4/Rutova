@@ -30,6 +30,11 @@ pub struct Seen {
     pub desk: RealDesk,
     pub sample: Option<TelemetrySample>,
     pub wallpaper: Option<Arc<Still>>,
+    pub fit: String,
+    /// What Windows shows where no picture is.
+    pub colour: Option<u32>,
+    /// The wallpaper of ours that played then:
+    pub desk_picture: (String, String),
 }
 
 /// Numbers to show until the real ones are there.
@@ -57,9 +62,12 @@ fn example_sample() -> TelemetrySample {
 
 /// The wallpaper itself, or neutral hills light enough to show see-through styles.
 pub fn backdrop(c: &mut Canvas, screen: Rect, v: &View, fit: &str) {
-    c.fill(screen, PURE_BLACK, 0.0);
+    c.fill(screen, v.desk_colour.unwrap_or(PURE_BLACK), 0.0);
     if let Some(wallpaper) = &v.preview {
         c.image_fit(wallpaper, screen, fit);
+        return;
+    }
+    if v.desk_colour.is_some() {
         return;
     }
     c.fill_linear(screen, 0.0, (0x8A8A8A, 1.0), (0x4A4A4A, 1.0));

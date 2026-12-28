@@ -586,6 +586,9 @@ struct App {
     startup_enabled: bool,
     selection_error: String,
     current_asset: String,
+    /// Picture and fit of the wallpaper that plays; no picture when Windows shows its own.
+    desk_picture: (String, String),
+    desk_known: bool,
     preview: Json,
     optimization: Json,
     optimizer_choice: String,
@@ -983,6 +986,8 @@ impl App {
             startup_enabled: false,
             selection_error: String::new(),
             current_asset: String::new(),
+            desk_picture: Default::default(),
+            desk_known: false,
             preview: Json::Null,
             optimization: Json::Null,
             optimizer_choice: "balanced".into(),
@@ -2657,24 +2662,23 @@ impl App {
     fn look_at_desk(&mut self) {
         let wanted = matches!(self.page, PAGE_DESKTOP | layout::PAGE_WIDGETS);
         let private = self.still_capture && std::env::var_os("RUTOVA_CAPTURE_REAL").is_none();
-        if !wanted || private || self.looking || self.looked_at.is_some_and(|at| at.elapsed() < LOOK_AGAIN) {
+        if !wanted || private || self.minimized || self.resting || !(self.desk_known || self.still_capture) || self.looking || self.looked_at.is_some_and(|at| at.elapsed() < LOOK_AGAIN) {
             return;
         }
         self.looking = true;
-        let ours = self.running && !self.current_asset.is_empty();
-        let poster = ours
-            .then(|| self.library.find(&self.current_asset))
-            .flatten()
-            .map(|index| PathBuf::from(text(&self.library.entries[index], "poster", "")));
+        let desk_picture = self.desk_picture.clone();
         let (raw, slot) = (self.window.0 as isize, Arc::clone(&self.seen_pending));
         let widgets = self.widgets.widgets.clone();
         let read = move || {
-            let picture = if ours { poster } else { rutova_win::real_desk::windows_wallpaper() };
+            let ours = !desk_picture.0.is_empty();
+            let picture = if ours { Some(PathBuf::from(&desk_picture.0)) } else { rutova_win::real_desk::windows_wallpaper() };
+            let fit = if ours { desk_picture.1.clone() } else { rutova_win::real_desk::windows_fit().into() };
+            let colour = if ours { Some(0) } else { rutova_win::real_desk::windows_colour() };
             let shown = picture.as_deref().map(|path| path.to_string_lossy().into_owned()).unwrap_or_default();
             let facts = std::thread::spawn(move || rutova_win::widgets::use_real_facts(&widgets, &shown));
             let wallpaper = picture.and_then(|path| imaging::read_still(&path, 1280, 720).ok()).map(Arc::new);
             let desk = rutova_win::real_desk::read();
-            desktop_preview::Seen { desk, wallpaper, sample: facts.join().ok() }
+            desktop_preview::Seen { desk, wallpaper, fit, colour, desk_picture, sample: facts.join().ok() }
         };
         if self.still_capture {
             self.seen = Arc::new(read());
@@ -2713,6 +2717,28 @@ impl App {
         let seconds = u64::from(rutova_win::real_desk::seconds_to_next_minute());
         unsafe { SetTimer(Some(self.window), TIMER_LOOK, seconds as u32 * 1000 + 200, None) };
         self.repaint();
+        self.follow_desk();
+    }
+
+    /// Reads the desktop again when another wallpaper plays than the one that was read.
+    fn follow_desk(&mut self) {
+        if self.desk_known && self.seen.desk_picture != self.desk_picture {
+            self.looked_at = None;
+            self.look_at_desk();
+        }
+    }
+
+    /// Picture, fit and colour that the previews show as the desktop.
+    fn desk_look(&self) -> (Option<Arc<Still>>, String, Option<u32>) {
+        let seen = &self.seen;
+        if seen.colour.is_some() && seen.desk_picture == self.desk_picture {
+            return (seen.wallpaper.clone(), seen.fit.clone(), seen.colour);
+        }
+        let (poster, fit) = &self.desk_picture;
+        if !self.desk_known && self.still_capture {
+            return (self.preview_bitmap.clone(), self.fit.clone(), None);
+        }
+        (self.library_bitmaps.get(poster).cloned(), fit.clone(), None)
     }
 
     fn spawn_update_check(&self, asked: bool) {
@@ -5093,12 +5119,7 @@ impl App {
             if self.looked_at.is_some() {
                 view.clock = rutova_win::real_desk::clock();
             }
-            if self.seen.wallpaper.is_some() {
-                view.preview = self.seen.wallpaper.clone();
-                if !self.running || self.current_asset.is_empty() {
-                    view.fit = "fill".into();
-                }
-            }
+            (view.preview, view.fit, view.desk_colour) = self.desk_look();
         }
         view.on_desktop = self.running && !self.path.is_empty() && self.path == self.current_asset;
         if self.page == layout::PAGE_WIDGETS {
@@ -5576,7 +5597,7 @@ impl App {
                 let picked = if component.selected { 1.0 } else { 0.0 };
                 component.on_t = self.motion.at((widget.id, -1, Part::On), picked);
                 if tiles::is_style(widget.id) {
-                    component.image = self.seen.wallpaper.clone().or_else(|| self.preview_bitmap.clone());
+                    component.image = self.desk_look().0;
                 }
                 if tiles::is_screen(widget.id) {
                     component.image = self.screen_picture(widget.id);
@@ -10048,6 +10069,8 @@ impl App {
         self.stay_on_own_file();
         if !result.reply.is_null() {
             self.display_status(&result.reply);
+            self.desk_known = true;
+            self.follow_desk();
             self.sync_update_badge();
         }
         if matches!(
@@ -10177,6 +10200,8 @@ impl App {
 
     fn display_status(&mut self, status: &Json) {
         self.last_status = status.clone();
+        let shown = |of: &Json| (text(of, "poster", ""), text(of, "fit", "fill"));
+        let mut desk_picture = status.get("configuration").map(shown).unwrap_or_default();
         let mut active = if status.contains("configuration") {
             status
                 .get("configuration")
@@ -10188,6 +10213,7 @@ impl App {
         let state = text(status, "state", "not-running");
         if matches!(state.as_str(), "not-running" | "stopped" | "desktop-tools") {
             active.clear();
+            desk_picture = Default::default();
         }
         if !self.selected_output.is_empty() {
             if let Some(outputs) = status.get("outputs").and_then(Json::as_array) {
@@ -10196,11 +10222,16 @@ impl App {
                     if selected_output_row_in(row, &self.selected_output, total) {
                         if let Some(assignment) = row.get("assignment") {
                             active = text(assignment, "path", "");
+                            desk_picture = shown(assignment);
                         }
                     }
                 }
             }
         }
+        if desk_picture.0.is_empty() || active.is_empty() {
+            desk_picture = Default::default();
+        }
+        self.desk_picture = desk_picture;
         let active = self.library.own_path(&active);
         if self.current_asset != active {
             self.current_asset = active;

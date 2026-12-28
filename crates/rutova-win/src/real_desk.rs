@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 use windows::core::{w, IUnknown, Interface, GUID, HRESULT, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Graphics::Gdi::{GetSysColor, COLOR_BACKGROUND};
 use windows::Win32::Globalization::{GetDateFormatEx, GetLocaleInfoEx, GetTimeFormatEx, DATE_SHORTDATE, LOCALE_ITIME, TIME_NOSECONDS};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, CLSCTX_INPROC_SERVER,
@@ -18,7 +19,7 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::Security::Authentication::Identity::{GetUserNameExW, NameDisplay};
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_SZ};
 use windows::Win32::UI::Accessibility::{CUIAutomation8, IUIAutomation, TreeScope_Descendants};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{
@@ -115,6 +116,31 @@ pub fn windows_wallpaper() -> Option<PathBuf> {
     let end = path.iter().position(|unit| *unit == 0)?;
     let path = PathBuf::from(String::from_utf16_lossy(&path[..end]));
     path.is_file().then_some(path)
+}
+
+/// How Windows lays its own picture on the desktop.
+pub fn windows_fit() -> &'static str {
+    let mut said = [0u16; 8];
+    let mut size = std::mem::size_of_val(&said) as u32;
+    let place = Some(said.as_mut_ptr() as *mut c_void);
+    let (key, value) = (w!("Control Panel\\Desktop"), w!("WallpaperStyle"));
+    let read = unsafe { RegGetValueW(HKEY_CURRENT_USER, key, value, RRF_RT_REG_SZ, None, place, Some(&mut size)) };
+    let end = said.iter().position(|unit| *unit == 0).unwrap_or(0);
+    fit_name(if read.is_ok() { &said[..end] } else { &[] })
+}
+
+fn fit_name(style: &[u16]) -> &'static str {
+    match String::from_utf16_lossy(style).as_str() {
+        "6" => "fit",
+        "2" => "stretch",
+        _ => "fill",
+    }
+}
+
+/// The plain colour behind the picture, red first.
+pub fn windows_colour() -> Option<u32> {
+    let colour = unsafe { GetSysColor(COLOR_BACKGROUND) };
+    Some(colour.swap_bytes() >> 8)
 }
 
 pub(crate) struct Com(bool);
@@ -478,6 +504,8 @@ mod tests {
         assert_eq!(pinned_ids(text).unwrap(), ["shell:AppsFolder\\A_b!App", "shell:AppsFolder\\Code", "C:\\x.lnk"]);
         assert_eq!(pinned_ids(r#"{"pinnedList":[]}"#).unwrap().len(), 0);
         assert!(pinned_ids("nothing").is_none());
+        let fit = |style: &str| fit_name(&style.encode_utf16().collect::<Vec<_>>());
+        assert_eq!([fit("10"), fit("6"), fit("2"), fit("22"), fit("")], ["fill", "fit", "stretch", "fill", "fill"]);
         assert!(!full_path("%APPDATA%\\a.lnk").contains('%'));
         assert_eq!(full_path("C:\\100%\\a.lnk"), "C:\\100%\\a.lnk");
     }
