@@ -38,7 +38,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_LIGHT, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
     DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING,
-    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -983,6 +983,16 @@ impl PremulWidgetCanvas {
         Some(fmt)
     }
 
+    /// Lets centred text of this size go on in a second line.
+    fn wrap_text(&mut self, size: f32, weight: u8, on: bool) {
+        if let Some(format) = self.text_format(FontFamilyKind::Ui, size, weight, AlignKind::Center) {
+            let how = if on { DWRITE_WORD_WRAPPING_WRAP } else { DWRITE_WORD_WRAPPING_NO_WRAP };
+            unsafe {
+                let _ = format.SetWordWrapping(how);
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_text(
         &mut self,
@@ -1693,35 +1703,48 @@ fn render_music_card(
     let color = signal_col(pal);
     let pad = 14.0;
     let wide = w - pad * 2.0;
+    // A video keeps its own shape, and its longer title gets the room below it.
+    let video = data.cover.is_some_and(|cover| cover.width * 5 > cover.height * 6);
+    let tall = if video { wide * 9.0 / 16.0 } else { wide };
 
     if let Some(cover) = data.cover {
-        c.draw_still_filling(cover, pad, pad, wide, wide, 16.0);
+        c.draw_still_filling(cover, pad, pad, wide, tall, if video { 14.0 } else { 16.0 });
     } else {
         c.fill_rr(pad, pad, wide, wide, 16.0, pal.ink, 0.08);
         draw_note(c, w / 2.0, pad + wide / 2.0, 2.4, pal.sub_ink);
     }
 
     const BARS: usize = 16;
-    let middle = pad + wide + 25.0;
+    let middle = if video { 173.0 } else { pad + wide + 25.0 };
+    let (thick, reach) = if video { (6.0, 52.0) } else { (4.0, 22.0) };
     let step = wide / BARS as f32;
     for bar in 0..BARS {
         let part = &data.spectrum[bar * SPECTRUM_BANDS / BARS..(bar + 1) * SPECTRUM_BANDS / BARS];
         let loud = if data.spectrum_active { part.iter().copied().fold(0.0, f32::max).clamp(0.0, 1.0) } else { 0.0 };
-        let tall = 4.0 + loud * 22.0;
-        let x = pad + (bar as f32 + 0.5) * step - 2.0;
-        c.fill_rr(x, middle - tall / 2.0, 4.0, tall, 2.0, color, if data.spectrum_active { 1.0 } else { 0.35 });
+        let tall = thick + loud * reach;
+        let x = pad + (bar as f32 + 0.5) * step - thick / 2.0;
+        c.fill_rr(x, middle - tall / 2.0, thick, tall, thick / 2.0, color, if data.spectrum_active { 1.0 } else { 0.35 });
     }
 
     let media = data.media;
     let named = media.active && !media.title.is_empty();
     let quiet = if inst.param.trim().is_empty() { "Nothing playing" } else { inst.param.trim() };
     let title = if named { media.title.as_str() } else { quiet };
+    if video {
+        c.wrap_text(16.0, 2, true);
+        c.draw_text(
+            title, pad, 226.0, wide, 44.0, FontFamilyKind::Ui, 16.0, 2, AlignKind::Center, pal.ink, 1.0, pal.halo,
+        );
+        c.wrap_text(16.0, 2, false);
+    }
     let mut line = |text: &str, y: f32, size: f32, weight: u8, ink: u32| {
         c.draw_text(
             text, pad, y, wide, size * 1.6, FontFamilyKind::Ui, size, weight, AlignKind::Center, ink, 1.0, pal.halo,
         );
     };
-    line(title, 248.0, 16.0, 2, pal.ink);
+    if !video {
+        line(title, 248.0, 16.0, 2, pal.ink);
+    }
     if named {
         line(&media.artist, 272.0, 13.0, 1, pal.sub_ink);
     }

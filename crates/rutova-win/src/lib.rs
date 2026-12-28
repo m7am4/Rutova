@@ -34,6 +34,7 @@ pub mod telemetry;
 pub mod tray;
 pub mod trigger;
 pub mod updates;
+pub mod video_picture;
 pub mod wallpaper;
 pub mod web;
 pub mod widget_providers;

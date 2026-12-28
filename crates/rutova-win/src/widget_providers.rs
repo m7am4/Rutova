@@ -8,6 +8,7 @@ use crate::session::windows_build;
 use crate::shell_icons::{default_browser_exe, launch_radial_item, shell_open, terminal_exe_path};
 use crate::strings::to_wide;
 use crate::telemetry::SystemTelemetry;
+use crate::video_picture;
 use rutova_core::radial::RadialItem;
 use rutova_core::taskbar_hud::TelemetrySample;
 use rutova_core::widgets::{
@@ -2053,9 +2054,9 @@ impl Deep {
     }
 }
 
-struct MtaComGuard(bool);
+pub(crate) struct MtaComGuard(bool);
 impl MtaComGuard {
-    fn enter() -> Self {
+    pub(crate) fn enter() -> Self {
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         Self(hr.is_ok())
     }
@@ -2357,7 +2358,7 @@ pub enum MediaAction {
     Repeat,
 }
 
-const COVER_PIXELS: u32 = 480;
+pub(crate) const COVER_PIXELS: u32 = 480;
 const COVER_LARGEST_FILE: u64 = 12 * 1024 * 1024;
 /// Players often change the title first and the cover a moment later.
 const COVER_LOOKS: u32 = 4;
@@ -2506,6 +2507,9 @@ fn media_session_loop(shared: Arc<(Mutex<MediaShared>, Condvar)>, gen: Arc<Atomi
     let mut cover_song = (String::new(), String::new());
     let mut cover_file: Vec<u8> = Vec::new();
     let mut cover_looks = 0u32;
+    let mut logo_only = false;
+    let mut asked = false;
+    let mut video: Option<std::sync::mpsc::Receiver<Arc<Still>>> = None;
 
     loop {
         let (enabled, want_cover, action) = {
@@ -2592,14 +2596,36 @@ fn media_session_loop(shared: Arc<(Mutex<MediaShared>, Condvar)>, gen: Arc<Atomi
                             if cover_song.0 != next_info.title || cover_song.1 != next_info.artist {
                                 cover_song = (next_info.title.clone(), next_info.artist.clone());
                                 cover_looks = COVER_LOOKS;
+                                if asked {
+                                    cover_file.clear();
+                                    next_cover = Some(None);
+                                }
+                                (logo_only, asked, video) = (true, false, None);
                             }
                             if cover_looks > 0 {
                                 cover_looks -= 1;
                                 let file = cover_bytes(&props).unwrap_or_default();
                                 if file != cover_file {
                                     let still = imaging::still_from_png(&file, COVER_PIXELS, COVER_PIXELS).ok();
-                                    next_cover = Some(still.map(Arc::new));
+                                    logo_only = still.as_ref().is_none_or(video_picture::is_logo);
+                                    if !(asked && logo_only) {
+                                        next_cover = Some(still.map(Arc::new));
+                                    }
                                     cover_file = file;
+                                }
+                            }
+                            if logo_only
+                                && !asked
+                                && cover_looks + 1 < COVER_LOOKS
+                                && video_picture::is_on_youtube(&next_info.title)
+                            {
+                                asked = true;
+                                video = Some(video_picture::look_up(&next_info.title, &next_info.artist, COVER_PIXELS));
+                            }
+                            if let Some(still) = video.as_ref().and_then(|answer| answer.try_recv().ok()) {
+                                video = None;
+                                if logo_only {
+                                    next_cover = Some(Some(still));
                                 }
                             }
                         }

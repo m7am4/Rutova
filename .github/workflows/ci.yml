@@ -34,10 +34,10 @@ jobs:
         shell: pwsh
         run: |
           $out = "$env:GITHUB_WORKSPACE/target/ci-package"
-          ./tools/windows/package-rust.ps1 -BinaryDirectory target/release -Destination "$out/Rutova-ci" -Version '3.0.7'
+          ./tools/windows/package-rust.ps1 -BinaryDirectory target/release -Destination "$out/Rutova-ci" -Version '3.1.0'
           $zip = Join-Path $out 'Rutova-ci-windows-x64.zip'
           ./tools/windows/build-setup.ps1 -PackageZip $zip -OutputExe "$out/Rutova-ci-Setup.exe"
-          ./tools/windows/check-package.ps1 -PackageZip $zip -SetupExe "$out/Rutova-ci-Setup.exe" -ExpectCommit (git rev-parse HEAD).Trim() -ExpectVersion '3.0.7'
+          ./tools/windows/check-package.ps1 -PackageZip $zip -SetupExe "$out/Rutova-ci-Setup.exe" -ExpectCommit (git rev-parse HEAD).Trim() -ExpectVersion '3.1.0'
           if ($LASTEXITCODE) { throw 'Package integrity check failed' }
       - uses: actions/upload-artifact@v4
         if: always()

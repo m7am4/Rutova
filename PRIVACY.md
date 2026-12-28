@@ -8,6 +8,8 @@ Policies inspect window identities, geometry, visibility and foreground state; t
 
 **Move with music.** While this switch is on and the wallpaper can be seen, Rutova listens to the sound your PC plays, only to measure how strong the beat is. It does not use the microphone, and it neither keeps nor sends any sound.
 
+**Video pictures (music card).** Some browsers give Windows only their own logo for a video. When a browser window shows that the video is on YouTube, and the music card is on the desktop, Rutova looks up its title and channel on youtube.com to show its picture. Titles from other sites are never sent.
+
 **Clipboard history (search bar).** What you copy is kept on this PC for the time you pick on the Search page (three months at first), or not at all when you pick **Off**. The files `clipboard.dat` and `clips` in `%LOCALAPPDATA%\Rutova` are locked with your Windows account. Copies that an app marks as private, and copies from known password managers, are never kept. **Keep Nothing from** in the action menu leaves out any other app, and **Delete All** removes everything. Nothing is uploaded.
 
 **File search (search bar).** To find files, the search bar keeps a list of the names, places and change times of your files in `%LOCALAPPDATA%\Rutova\files.dat`. It covers the built-in drives of your PC while the search bar is on, and **Leave Out of Search** in the action menu leaves out any folder. It never lists what is in a file; it only reads `.gitignore` files, to leave out folders that programs make again. The preview reads only the file you picked, and keeps nothing of it. Nothing is sent anywhere.

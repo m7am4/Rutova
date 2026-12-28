@@ -1683,6 +1683,18 @@ struct RealFacts {
     photo: (String, Option<Arc<crate::imaging::Still>>),
 }
 
+fn video_cover(
+    playing: &crate::widget_providers::MediaSessionInfo,
+    cover: Option<Arc<crate::imaging::Still>>,
+) -> Option<Arc<crate::imaging::Still>> {
+    use crate::video_picture::{is_logo, is_on_youtube, look_up};
+    if !cover.as_deref().is_none_or(is_logo) || !is_on_youtube(&playing.title) {
+        return cover;
+    }
+    let found = look_up(&playing.title, &playing.artist, crate::widget_providers::COVER_PIXELS);
+    found.recv_timeout(Duration::from_secs(5)).ok().or(cover)
+}
+
 static REAL_FACTS: Mutex<Option<Arc<RealFacts>>> = Mutex::new(None);
 
 fn weather_town(widget: &WidgetInstance) -> String {
@@ -1728,7 +1740,12 @@ pub fn use_real_facts(widgets: &[WidgetInstance], poster: &str) -> TelemetrySamp
         power: read_power_snapshot(true),
         audio: read_audio_and_quick_state(&brightness),
         weather,
-        music: playing.active.then(|| (playing, music.cover())),
+        music: playing.active.then(|| {
+            let cover = music.cover();
+            let on_desktop = widgets.iter().any(|one| one.enabled && one.kind == "music_card");
+            let cover = if on_desktop { video_cover(&playing, cover) } else { cover };
+            (playing, cover)
+        }),
         photo: PhotoFrameCache::default().get_photo("", poster, false),
         sample: sample.clone(),
     };
