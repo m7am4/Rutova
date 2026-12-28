@@ -2036,7 +2036,7 @@ unsafe extern "system" fn pcb_invoke(
     let prop_tag = cb.prop_tag;
     let tid = GetCurrentThreadId();
     let mut should_enqueue = false;
-    let info: Option<(*mut c_void, *mut c_void, usize)> = UI_STATE.with(|cell| {
+    let info: Option<(*mut c_void, *mut c_void, usize, usize)> = UI_STATE.with(|cell| {
         let Ok(state) = cell.try_borrow() else {
             return None;
         };
@@ -2054,12 +2054,18 @@ unsafe extern "system" fn pcb_invoke(
             return None;
         }
         com_add_ref(target.do_iface);
-        Some((target.do_iface, dp, props.unset_key))
+        let painted = matches!(prop_tag, PROP_FILL | PROP_PANEL_BG | PROP_BORDER_BG);
+        let own_key = if painted { canonical_iunknown_key(target.own_brush.val) } else { 0 };
+        Some((target.do_iface, dp, props.unset_key, own_key))
     });
-    let mut snap_opt = if let Some((do_iface, dp, unset_key)) = info {
-        let s = PropSnapshot::capture(do_iface, dp, unset_key);
+    let mut snap_opt = if let Some((do_iface, dp, unset_key, own_key)) = info {
+        let local = do_read_local_value(do_iface, dp);
+        let local_key = canonical_iunknown_key(local);
+        com_release(local);
+        let snap = (!still_our_brush(local_key, own_key))
+            .then(|| PropSnapshot::capture(do_iface, dp, unset_key));
         com_release(do_iface);
-        Some(s)
+        snap
     } else {
         None
     };
@@ -2135,6 +2141,11 @@ unsafe extern "system" fn pcb_invoke(
         }
     }
     S_OK
+}
+
+/// A hover colour shown over our brush is not the element's own colour.
+fn still_our_brush(local_key: usize, own_key: usize) -> bool {
+    own_key != 0 && local_key == own_key
 }
 
 // ---------- Per-UI-Thread Styling State ----------
@@ -2815,6 +2826,7 @@ struct TrackedTarget {
     orig_margin: PropSnapshot,
     orig_visibility: PropSnapshot,
     orig_bg: PropSnapshot,
+    own_brush: PropSnapshot,
     orig_border_brush: PropSnapshot,
     orig_border_thickness: PropSnapshot,
     orig_corner_radius: PropSnapshot,
@@ -4134,6 +4146,7 @@ unsafe fn register_target_on_ui_thread(
         orig_margin: PropSnapshot::default(),
         orig_visibility: PropSnapshot::default(),
         orig_bg: PropSnapshot::default(),
+        own_brush: PropSnapshot::default(),
         orig_border_brush: PropSnapshot::default(),
         orig_border_thickness: PropSnapshot::default(),
         orig_corner_radius: PropSnapshot::default(),
@@ -5717,6 +5730,23 @@ unsafe fn apply_target_on_ui_thread(ctx: &TapContext, key: usize, cfg: &TapConfi
             }
         }
     }
+    let (own_dp, painted) = match target_owned.kind {
+        TargetKind::BgFill => (shape_fill, target_owned.fill_modified),
+        TargetKind::RootGrid | TargetKind::SystemTrayGrid => (panel_bg, target_owned.panel_modified),
+        TargetKind::TaskButtonBg | TargetKind::TrayInnerBg | TargetKind::SearchPillBg => {
+            (border_bg, target_owned.tile_modified)
+        }
+        TargetKind::BgStroke | TargetKind::TaskbarFrame => (std::ptr::null_mut(), false),
+    };
+    target_owned.own_brush = PropSnapshot {
+        captured: painted,
+        local_unset: !painted,
+        val: if painted {
+            do_read_local_value(target_owned.do_iface, own_dp)
+        } else {
+            std::ptr::null_mut()
+        },
+    };
     target_owned.applied_sig = Some(sig);
     let kind = target_owned.kind;
     let orphan = UI_STATE.with(|cell| {
@@ -7923,6 +7953,13 @@ mod tests {
             classify_brush_class_name("Windows.UI.Xaml.Media.AcrylicBrush"),
             BrushClass::Other
         );
+    }
+
+    #[test]
+    fn hover_over_our_brush_never_becomes_the_saved_colour() {
+        assert!(still_our_brush(7, 7));
+        assert!(!still_our_brush(9, 7));
+        assert!(!still_our_brush(0, 0));
     }
 
     #[test]
