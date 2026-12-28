@@ -268,6 +268,15 @@ unsafe fn monitor_work_area_dips() -> Option<(f64, f64)> {
     Some((px_w / scale, px_h / scale))
 }
 
+/// A closed phone panel is still in Start, but it has no width.
+fn open_panel_width(actual: f64) -> f64 {
+    if actual >= 80.0 {
+        actual
+    } else {
+        0.0
+    }
+}
+
 unsafe fn detect_visible_companion_width(
     vth_statics: *mut c_void,
     target_do: *mut c_void,
@@ -283,10 +292,7 @@ unsafe fn detect_visible_companion_width(
                     && ui_is_visible(t.insp)
                 {
                     let (aw, _ah) = fe_get_actual_size(t.insp);
-                    let w = if aw >= 80.0 { aw } else { 340.0 };
-                    if w > max_w {
-                        max_w = w;
-                    }
+                    max_w = max_w.max(open_panel_width(aw));
                 }
             }
         }
@@ -328,10 +334,7 @@ unsafe fn detect_visible_companion_width(
                                 && (cn_low.contains("companion") || ct_low.contains("companion"));
                             let (aw, ah) = fe_get_actual_size(child);
                             if is_companion_named {
-                                let w = if aw >= 80.0 { aw } else { 340.0 };
-                                if w > max_w {
-                                    max_w = w;
-                                }
+                                max_w = max_w.max(open_panel_width(aw));
                             } else if aw >= 160.0 && ah >= 200.0 && aw > max_w {
                                 max_w = aw;
                             }
@@ -1520,7 +1523,6 @@ struct StartTrackedTarget {
 }
 
 impl StartTrackedTarget {
-    /// Gives width, height and position back to Windows, but only if they were changed here:
     /// As tall as what is in it, standing on the taskbar. The width stays what Windows made it.
     unsafe fn fit_height(&mut self, props: &StartPropsCopy, stands: bool) {
         for (saved, prop) in [
@@ -1546,6 +1548,7 @@ impl StartTrackedTarget {
         self.dims_forced = true;
     }
 
+    /// Gives width, height and position back to Windows, but only if they were changed here.
     unsafe fn release_dims(&mut self, props: &StartPropsCopy) {
         let was_forced = std::mem::take(&mut self.dims_forced);
         for (saved, prop) in [
@@ -2435,6 +2438,13 @@ unsafe fn apply_target_on_ui_thread(
                     let all_hidden = cfg.hide_recommended && cfg.hide_all_apps;
                     let shorter = if is_classic { all_hidden } else { cfg.hide_all_apps };
                     let allow_compact_h = shorter && dims.clamp_compact_height;
+                    if obj_name == "MainMenu" {
+                        let (w, h) = fe_get_actual_size(target.insp);
+                        diag_start_log(&format!(
+                            "MainMenu {w:.0}x{h:.0} size={} shorter={allow_compact_h} panel={companion_w:?}",
+                            cfg.size
+                        ));
+                    }
                     if !forces_size(cfg.size) {
                         let menu = obj_name == "MainMenu" || obj_type.ends_with("StartSizingFrame");
                         if allow_compact_h && !is_classic && (menu || obj_name == "AnimationRoot") {
@@ -3878,6 +3888,12 @@ mod tests {
             reg.record_add(2, 5, "Windows.UI.Xaml.Controls.ItemsWrapGrid", ""),
             Some(StartTargetKind::AllAppsSection)
         );
+    }
+
+    #[test]
+    fn a_closed_phone_panel_does_not_count() {
+        assert_eq!(open_panel_width(0.0), 0.0);
+        assert_eq!(open_panel_width(320.0), 320.0);
     }
 
     #[test]
