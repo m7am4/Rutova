@@ -10,13 +10,13 @@ use crate::widget_providers::{
     dock_entry_to_radial, launch_dock_target, read_audio_and_quick_state, read_hardware_specs,
     read_power_snapshot, read_primary_display_mode, scan_fixed_drives, set_master_volume_pct,
     system_uptime_secs, toggle_desktop_icons, toggle_master_mute, toggle_mic_mute,
-    toggle_power_saver_scheme, trigger_screenshot, trigger_sleep_display, AudioSpectrumWorker,
+    open_browser, show_power_box, toggle_power_saver_scheme, trigger_screenshot, trigger_sleep_display, AudioSpectrumWorker,
     AudioState, BrightnessController, DisplayInfo, DriveUsage, HardwareSpecs, MediaAction,
     MediaSessionWorker, NetFeedWorker, PhotoFrameCache, PingWorker, PowerAndBtSnapshot,
     SparklineHistory, SpotlightProvider, SpotlightResult, SPECTRUM_BANDS,
 };
 use crate::widget_render::{
-    base_widget_dimensions, render_widget, HitZone, PremulWidgetCanvas, WidgetAction, WidgetDib,
+    base_widget_dimensions, render_widget, HitZone, PremulWidgetCanvas, QuickIcon, WidgetAction, WidgetDib,
     WidgetRenderData,
 };
 use rutova_core::taskbar_hud::TelemetrySample;
@@ -386,10 +386,11 @@ impl DesktopWidgetsController {
             .unwrap_or("1.1.1.1");
         self.ping_worker.configure(need_ping, ping_host);
 
-        let need_spectrum = ["vis_bubble", "monstercat_eq", "tile_sound"].iter().any(|kind| active_kinds.contains(kind));
+        let need_spectrum = ["vis_bubble", "monstercat_eq", "tile_sound", "music_card"].iter().any(|kind| active_kinds.contains(kind));
         self.spectrum_worker.set_enabled(need_spectrum);
 
-        let need_media = active_kinds.contains("media_pill") || active_kinds.contains("vis_bubble");
+        let need_media = ["media_pill", "vis_bubble", "greeting_clock", "music_card"].iter().any(|kind| active_kinds.contains(kind));
+        self.media_worker.set_cover_wanted(active_kinds.contains("music_card"));
         self.media_worker.set_enabled(need_media);
 
         let need_cpu = active_kinds.iter().any(|k| {
@@ -449,6 +450,7 @@ impl DesktopWidgetsController {
         let need_power = need_bt
             || active_kinds.contains("glass_pill_clock")
             || active_kinds.contains("thermal_power_pill")
+            || active_kinds.contains("icon_row")
             || active_kinds.contains("control_center");
         if need_power && self.power_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(4)) {
             self.power_cache = read_power_snapshot(need_bt);
@@ -477,6 +479,7 @@ impl DesktopWidgetsController {
         let net_info = telemetry.net_adapter_info();
         let ping_ms = self.ping_worker.last_ms();
         let media_info = self.media_worker.info();
+        let cover = self.media_worker.cover();
         let spec_active = self.spectrum_worker.is_active();
         let spectrum_bands = if spec_active {
             self.spectrum_worker.bands()
@@ -638,6 +641,7 @@ impl DesktopWidgetsController {
                 weather: wd.as_ref(),
                 tickers: &tickers,
                 media: &media_info,
+                cover: cover.as_ref(),
                 spectrum: &spectrum_bands,
                 spectrum_active: spec_active,
                 focus_elapsed_sec,
@@ -814,6 +818,20 @@ impl DesktopWidgetsController {
                 "swiss_analog" | "nothing_twin_dials" | "orbital_telemetry" | "tile_rings" | "sparkline_graph"
                 | "net_speed_ping" | "thermal_power_pill" | "display_fps_badge" | "smart_summary" => {
                     push_ms(1000);
+                }
+                "music_card" => {
+                    if self.spectrum_worker.is_active() {
+                        push_ms(50);
+                    } else {
+                        push_ms(1000);
+                    }
+                }
+                "greeting_clock" => {
+                    push_ms(2000);
+                    has_minute_aligned = true;
+                }
+                "icon_row" => {
+                    push_ms(5000);
                 }
                 "media_pill" => {
                     if self.media_worker.info().playing {
@@ -1180,6 +1198,9 @@ impl DesktopWidgetsController {
             WidgetAction::MediaPrev => self.media_worker.send_action(MediaAction::Prev),
             WidgetAction::MediaPlayPause => self.media_worker.send_action(MediaAction::PlayPause),
             WidgetAction::MediaNext => self.media_worker.send_action(MediaAction::Next),
+            WidgetAction::MediaShuffle => self.media_worker.send_action(MediaAction::Shuffle),
+            WidgetAction::MediaRepeat => self.media_worker.send_action(MediaAction::Repeat),
+            WidgetAction::Quick(icon) => run_quick_icon(icon),
             WidgetAction::SparklineCycle => {
                 if let Some(inst) = settings.widgets.iter().find(|w| w.uid == uid) {
                     let cur = self
@@ -1442,6 +1463,7 @@ impl DesktopWidgetsController {
                 weather: wd.as_ref(),
                 tickers: &tickers,
                 media: &media,
+                cover: None,
                 spectrum: &demo_spec,
                 spectrum_active: true,
                 focus_elapsed_sec: 420,
@@ -1606,7 +1628,7 @@ fn widget_sample_pixels(
 ) -> Option<(Vec<u8>, i32, i32)> {
     use crate::telemetry::NetAdapterInfo;
     use crate::widget_providers::{
-        DisplayInfo, DriveUsage, HardwareSpecs, MediaSessionInfo, PowerAndBtSnapshot,
+        DisplayInfo, DriveUsage, HardwareSpecs, MediaSessionInfo, PowerAndBtSnapshot, RepeatMode,
         SparklineHistory, TickerQuote, WeatherData,
     };
     use rutova_core::widgets::WeatherGlyphKind;
@@ -1733,7 +1755,10 @@ fn widget_sample_pixels(
         title: "Midnight Drive".into(),
         artist: "Synthwave Collective".into(),
         progress: 0.42,
+        shuffle: Some(false),
+        repeat: Some(RepeatMode::List),
     };
+    let cover = (entry.slug == "music_card").then(sample_photo_still);
     let demo_spec = [
         0.24, 0.38, 0.56, 0.72, 0.64, 0.84, 0.76, 0.52, 0.48, 0.68, 0.88, 0.74, 0.58, 0.71, 0.82,
         0.62, 0.46, 0.69, 0.65, 0.50, 0.40, 0.58, 0.75, 0.54, 0.43, 0.63, 0.51, 0.44, 0.34, 0.42,
@@ -1777,6 +1802,7 @@ fn widget_sample_pixels(
         weather: Some(&weather),
         tickers: &tickers,
         media: &media,
+        cover: cover.as_ref(),
         spectrum: &demo_spec,
         spectrum_active: true,
         focus_elapsed_sec: 420,
@@ -2001,6 +2027,25 @@ fn compute_widget_sig(
                 }
             }
         }
+        "music_card" => {
+            media_gen.hash(&mut h);
+            data.spectrum_active.hash(&mut h);
+            if data.spectrum_active {
+                for b in data.spectrum {
+                    ((b * 60.0).round() as i32).hash(&mut h);
+                }
+            }
+        }
+        "greeting_clock" => {
+            data.media.playing.hash(&mut h);
+            data.media.title.hash(&mut h);
+            data.media.artist.hash(&mut h);
+        }
+        "icon_row" => {
+            data.power.ac_online.hash(&mut h);
+            data.power.charging.hash(&mut h);
+            data.power.battery_pct.hash(&mut h);
+        }
         "media_pill" => {
             media_gen.hash(&mut h);
             (data.media.progress * 100.0).round().to_bits().hash(&mut h);
@@ -2051,6 +2096,21 @@ fn compute_widget_sig(
         _ => {}
     }
     h.finish()
+}
+
+fn run_quick_icon(icon: QuickIcon) {
+    let open = |target: &str| {
+        let _ = shell_open(HWND::default(), "open", target, "");
+    };
+    match icon {
+        QuickIcon::Computer => open("shell:MyComputerFolder"),
+        QuickIcon::Power => show_power_box(),
+        QuickIcon::ScreenOff => trigger_sleep_display(),
+        QuickIcon::Browser => open_browser(),
+        QuickIcon::Sound => open("ms-settings:sound"),
+        QuickIcon::Bin => open("shell:RecycleBinFolder"),
+        QuickIcon::Settings => open("ms-settings:"),
+    }
 }
 
 fn clamp_to_monitor_work_area(x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {

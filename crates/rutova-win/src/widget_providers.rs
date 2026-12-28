@@ -886,6 +886,24 @@ pub fn trigger_screenshot() {
     }
 }
 
+/// Windows' own box with Sleep, Shut down and Restart. Nothing happens until the person picks one.
+pub fn show_power_box() {
+    std::thread::spawn(|| {
+        let _com = MtaComGuard::enter();
+        let shell: windows::core::Result<windows::Win32::UI::Shell::IShellDispatch> =
+            unsafe { CoCreateInstance(&windows::Win32::UI::Shell::Shell, None, CLSCTX_ALL) };
+        if let Ok(shell) = shell {
+            let _ = unsafe { shell.ShutdownWindows() };
+        }
+    });
+}
+
+pub fn open_browser() {
+    if let Some(browser) = default_browser_exe() {
+        let _ = shell_open(HWND::default(), "open", &browser, "");
+    }
+}
+
 pub fn trigger_sleep_display() {
     std::thread::spawn(|| {
         std::thread::sleep(Duration::from_millis(420));
@@ -2228,6 +2246,25 @@ pub struct MediaSessionInfo {
     pub title: String,
     pub artist: String,
     pub progress: f32,
+    pub shuffle: Option<bool>,
+    pub repeat: Option<RepeatMode>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RepeatMode {
+    Off,
+    Song,
+    List,
+}
+
+impl RepeatMode {
+    fn next(self) -> Self {
+        match self {
+            Self::Off => Self::List,
+            Self::List => Self::Song,
+            Self::Song => Self::Off,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2235,12 +2272,53 @@ pub enum MediaAction {
     PlayPause,
     Next,
     Prev,
+    Shuffle,
+    Repeat,
+}
+
+const COVER_PIXELS: u32 = 480;
+const COVER_LARGEST_FILE: u64 = 12 * 1024 * 1024;
+/// Players often change the title first and the cover a moment later.
+const COVER_LOOKS: u32 = 4;
+
+/// How much of a song has played. Players report their position only now and then.
+fn played_part(position: i64, length: i64, reported: i64, now: i64, playing: bool) -> f32 {
+    if length <= 0 {
+        return 0.0;
+    }
+    let since = if playing && reported > 0 { (now - reported).clamp(0, length) } else { 0 };
+    let part = (position + since) as f64 / length as f64;
+    ((part.clamp(0.0, 1.0) * 200.0).round() / 200.0) as f32
+}
+
+fn windows_now() -> i64 {
+    let now = unsafe { windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime() };
+    (i64::from(now.dwHighDateTime) << 32) | i64::from(now.dwLowDateTime)
+}
+
+fn cover_bytes(
+    props: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties,
+) -> Option<Vec<u8>> {
+    use windows::Storage::Streams::{Buffer, DataReader, InputStreamOptions};
+    let stream = props.Thumbnail().ok()?.OpenReadAsync().ok()?.join().ok()?;
+    let size = stream.Size().ok()?;
+    if size == 0 || size > COVER_LARGEST_FILE {
+        return None;
+    }
+    let buffer = Buffer::Create(size as u32).ok()?;
+    let filled = stream.ReadAsync(&buffer, size as u32, InputStreamOptions::None).ok()?.join().ok()?;
+    let mut bytes = vec![0u8; filled.Length().ok()? as usize];
+    DataReader::FromBuffer(&filled).ok()?.ReadBytes(&mut bytes).ok()?;
+    let _ = stream.Close();
+    Some(bytes)
 }
 
 #[derive(Default)]
 struct MediaShared {
     enabled: bool,
+    want_cover: bool,
     info: MediaSessionInfo,
+    cover: Option<Arc<Still>>,
     pending: VecDeque<MediaAction>,
     stop: bool,
 }
@@ -2291,6 +2369,14 @@ impl MediaSessionWorker {
         }
     }
 
+    pub fn set_cover_wanted(&self, want: bool) {
+        self.shared.0.lock().unwrap().want_cover = want;
+    }
+
+    pub fn cover(&self) -> Option<Arc<Still>> {
+        self.shared.0.lock().unwrap().cover.clone()
+    }
+
     pub fn send_action(&self, action: MediaAction) {
         let mut s = self.shared.0.lock().unwrap();
         s.pending.push_back(action);
@@ -2315,12 +2401,33 @@ impl Drop for MediaSessionWorker {
     }
 }
 
+fn windows_repeat(mode: RepeatMode) -> windows::Media::MediaPlaybackAutoRepeatMode {
+    use windows::Media::MediaPlaybackAutoRepeatMode as Windows;
+    match mode {
+        RepeatMode::Off => Windows::None,
+        RepeatMode::Song => Windows::Track,
+        RepeatMode::List => Windows::List,
+    }
+}
+
+fn repeat_from_windows(mode: windows::Media::MediaPlaybackAutoRepeatMode) -> RepeatMode {
+    use windows::Media::MediaPlaybackAutoRepeatMode as Windows;
+    match mode {
+        Windows::Track => RepeatMode::Song,
+        Windows::List => RepeatMode::List,
+        _ => RepeatMode::Off,
+    }
+}
+
 fn media_session_loop(shared: Arc<(Mutex<MediaShared>, Condvar)>, gen: Arc<AtomicU64>) {
     let _com = MtaComGuard::enter();
     let mut manager: Option<windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager> = None;
+    let mut cover_song = (String::new(), String::new());
+    let mut cover_file: Vec<u8> = Vec::new();
+    let mut cover_looks = 0u32;
 
     loop {
-        let (enabled, action) = {
+        let (enabled, want_cover, action) = {
             let mut s = shared.0.lock().unwrap();
             if s.stop {
                 return;
@@ -2333,7 +2440,7 @@ fn media_session_loop(shared: Arc<(Mutex<MediaShared>, Condvar)>, gen: Arc<Atomi
                 }
             }
             let act = s.pending.pop_front();
-            (s.enabled, act)
+            (s.enabled, s.want_cover, act)
         };
 
         if !enabled {
@@ -2354,6 +2461,14 @@ fn media_session_loop(shared: Arc<(Mutex<MediaShared>, Condvar)>, gen: Arc<Atomi
                         MediaAction::PlayPause => session.TryTogglePlayPauseAsync().and_then(|o| o.join()),
                         MediaAction::Next => session.TrySkipNextAsync().and_then(|o| o.join()),
                         MediaAction::Prev => session.TrySkipPreviousAsync().and_then(|o| o.join()),
+                        MediaAction::Shuffle => {
+                            let on = shared.0.lock().unwrap().info.shuffle.unwrap_or(false);
+                            session.TryChangeShuffleActiveAsync(!on).and_then(|o| o.join())
+                        }
+                        MediaAction::Repeat => {
+                            let now = shared.0.lock().unwrap().info.repeat.unwrap_or(RepeatMode::Off);
+                            session.TryChangeAutoRepeatModeAsync(windows_repeat(now.next())).and_then(|o| o.join())
+                        }
                     };
                     handled = res.is_ok();
                 }
@@ -2363,11 +2478,13 @@ fn media_session_loop(shared: Arc<(Mutex<MediaShared>, Condvar)>, gen: Arc<Atomi
                     MediaAction::PlayPause => send_vk_tap(VK_MEDIA_PLAY_PAUSE),
                     MediaAction::Next => send_vk_tap(VK_MEDIA_NEXT_TRACK),
                     MediaAction::Prev => send_vk_tap(VK_MEDIA_PREV_TRACK),
+                    MediaAction::Shuffle | MediaAction::Repeat => {}
                 }
             }
         }
 
         let mut next_info = MediaSessionInfo::default();
+        let mut next_cover: Option<Option<Arc<Still>>> = None;
         if let Some(mgr) = &manager {
             if let Ok(session) = mgr.GetCurrentSession() {
                 next_info.active = true;
@@ -2376,26 +2493,61 @@ fn media_session_loop(shared: Arc<(Mutex<MediaShared>, Condvar)>, gen: Arc<Atomi
                         next_info.playing =
                             st == windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
                     }
+                    if let Ok(can) = pb.Controls() {
+                        if can.IsShuffleEnabled().unwrap_or(false) {
+                            next_info.shuffle = Some(pb.IsShuffleActive().and_then(|v| v.Value()).unwrap_or(false));
+                        }
+                        if can.IsRepeatEnabled().unwrap_or(false) {
+                            let mode = pb.AutoRepeatMode().and_then(|v| v.Value()).unwrap_or_default();
+                            next_info.repeat = Some(repeat_from_windows(mode));
+                        }
+                    }
                 }
                 if let Ok(props_op) = session.TryGetMediaPropertiesAsync() {
                     if let Ok(props) = props_op.join() {
                         next_info.title = props.Title().map(|h| h.to_string_lossy()).unwrap_or_default();
                         next_info.artist = props.Artist().map(|h| h.to_string_lossy()).unwrap_or_default();
+                        if want_cover {
+                            if cover_song.0 != next_info.title || cover_song.1 != next_info.artist {
+                                cover_song = (next_info.title.clone(), next_info.artist.clone());
+                                cover_looks = COVER_LOOKS;
+                            }
+                            if cover_looks > 0 {
+                                cover_looks -= 1;
+                                let file = cover_bytes(&props).unwrap_or_default();
+                                if file != cover_file {
+                                    let still = imaging::still_from_png(&file, COVER_PIXELS, COVER_PIXELS).ok();
+                                    next_cover = Some(still.map(Arc::new));
+                                    cover_file = file;
+                                }
+                            }
+                        }
                     }
                 }
                 if let Ok(tl) = session.GetTimelineProperties() {
                     let start = tl.StartTime().map(|d| d.Duration).unwrap_or(0);
                     let end = tl.EndTime().map(|d| d.Duration).unwrap_or(0);
                     let pos = tl.Position().map(|d| d.Duration).unwrap_or(0);
-                    if end > start {
-                        next_info.progress = ((pos - start) as f32 / (end - start) as f32).clamp(0.0, 1.0);
-                    }
+                    let told = tl.LastUpdatedTime().map(|d| d.UniversalTime).unwrap_or(0);
+                    next_info.progress =
+                        played_part(pos - start, end - start, told, windows_now(), next_info.playing);
                 }
             }
         }
 
         {
             let mut s = shared.0.lock().unwrap();
+            if !want_cover || !next_info.active {
+                cover_song = Default::default();
+                cover_file.clear();
+                if s.cover.is_some() {
+                    next_cover = Some(None);
+                }
+            }
+            if let Some(cover) = next_cover {
+                s.cover = cover;
+                gen.fetch_add(1, Ordering::Release);
+            }
             if s.info != next_info {
                 s.info = next_info;
                 gen.fetch_add(1, Ordering::Release);
@@ -2748,6 +2900,41 @@ pub fn launch_dock_target(label: &str, target: &str, owner: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_song_moves_on_between_two_reports() {
+        assert_eq!(played_part(50, 100, 1_000, 1_020, true), 0.7);
+        assert_eq!(played_part(50, 100, 1_000, 1_020, false), 0.5);
+        assert_eq!(played_part(50, 100, 1_000, 9_000, true), 1.0);
+        assert_eq!(played_part(50, 100, 0, 9_000, true), 0.5);
+        assert_eq!(played_part(50, 100, 2_000, 1_000, true), 0.5);
+        assert_eq!(played_part(5, 0, 0, 0, true), 0.0);
+    }
+
+    #[test]
+    #[ignore = "reads what is playing on this PC"]
+    fn live_song_and_cover() {
+        let mut worker = MediaSessionWorker::new();
+        worker.set_cover_wanted(true);
+        worker.set_enabled(true);
+        std::thread::sleep(Duration::from_secs(4));
+        let info = worker.info();
+        println!(
+            "active {} playing {} named {} progress {} shuffle {:?} repeat {:?} cover {:?}",
+            info.active, info.playing, !info.title.is_empty(), info.progress, info.shuffle, info.repeat,
+            worker.cover().map(|cover| (cover.width, cover.height)),
+        );
+    }
+
+    #[test]
+    fn repeat_goes_round() {
+        let mut mode = RepeatMode::Off;
+        for expected in [RepeatMode::List, RepeatMode::Song, RepeatMode::Off] {
+            mode = mode.next();
+            assert_eq!(mode, expected);
+            assert_eq!(repeat_from_windows(windows_repeat(mode)), mode);
+        }
+    }
 
     #[test]
     fn drives_display_specs_and_power_read_live_hardware() {

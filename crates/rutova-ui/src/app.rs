@@ -366,7 +366,7 @@ const TILE_SURFACES: &[(&str, &str)] = &[("white", "White"), ("dark", "Dark"), (
 /// Styles to pick from for a kind of widget.
 fn surfaces_of(kind: &str) -> &'static [(&'static str, &'static str)] {
     let square = find_catalog(kind).is_some_and(|entry| entry.category == "tile");
-    if square { TILE_SURFACES } else { WGT_UI_SURFACES }
+    if square || matches!(kind, "greeting_clock" | "music_card" | "icon_row") { TILE_SURFACES } else { WGT_UI_SURFACES }
 }
 
 fn picks_picture(kind: &str) -> bool {

@@ -130,6 +130,48 @@ pub const WIDGET_CATALOG: &[WidgetCatalogEntry] = &[
         interactive: true,
     },
     WidgetCatalogEntry {
+        number: 55,
+        slug: "greeting_clock",
+        name: "Greeting clock",
+        category: "clocks",
+        default_w: 340,
+        default_h: 236,
+        default_surface: "clear",
+        default_accent: 0xF5F5F7,
+        default_param: "12h",
+        param_label: "Time",
+        summary: "A greeting, the day, the time and your song",
+        interactive: false,
+    },
+    WidgetCatalogEntry {
+        number: 56,
+        slug: "music_card",
+        name: "Music card",
+        category: "audio",
+        default_w: 220,
+        default_h: 372,
+        default_surface: "dark",
+        default_accent: 0xF5F5F7,
+        default_param: "",
+        param_label: "Text when nothing plays",
+        summary: "The cover, the song and its buttons",
+        interactive: true,
+    },
+    WidgetCatalogEntry {
+        number: 57,
+        slug: "icon_row",
+        name: "Quick icons",
+        category: "system",
+        default_w: 424,
+        default_h: 56,
+        default_surface: "dark",
+        default_accent: 0xF5F5F7,
+        default_param: "",
+        param_label: "Text at the end",
+        summary: "PC, power, screen, web, sound, bin, settings",
+        interactive: true,
+    },
+    WidgetCatalogEntry {
         number: 1,
         slug: "mond_clock",
         name: "Big day clock",
@@ -568,7 +610,8 @@ pub const WIDGET_CATALOG: &[WidgetCatalogEntry] = &[
 /// The answers of a widget option that has only a few, as saved value and button text.
 pub fn param_choices(slug: &str) -> &'static [(&'static str, &'static str)] {
     match slug {
-        "mond_clock" | "valli_clock" | "glass_pill_clock" | "flip_clock" | "nothing_clock" | "tile_clock" => {
+        "mond_clock" | "valli_clock" | "glass_pill_clock" | "flip_clock" | "nothing_clock" | "tile_clock"
+        | "greeting_clock" => {
             &[("24h", "24-hour"), ("12h", "12-hour")]
         }
         "month_calendar" => &[("mon", "Monday"), ("sun", "Sunday")],
@@ -1528,13 +1571,13 @@ mod tests {
 
     #[test]
     fn catalog_contains_all_selected_widgets() {
-        let expected: [u8; 36] = [
+        let expected: [u8; 39] = [
             1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 25, 26, 27, 29,
-            30, 31, 32, 33, 34, 35, 49, 50, 51, 52, 53, 54,
+            30, 31, 32, 33, 34, 35, 49, 50, 51, 52, 53, 54, 55, 56, 57,
         ];
         let mut actual: Vec<u8> = WIDGET_CATALOG.iter().map(|e| e.number).collect();
         actual.sort_unstable();
-        assert_eq!(actual.len(), 36);
+        assert_eq!(actual.len(), 39);
         assert_eq!(actual.as_slice(), &expected);
         for e in WIDGET_CATALOG {
             assert_eq!(find_catalog(e.slug).map(|c| c.number), Some(e.number));

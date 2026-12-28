@@ -66,7 +66,7 @@ The installer isn't signed, so Windows may show a warning before it opens.
     <td width="50%"><img src="docs/images/app-widgets.png" alt="Widgets page" width="100%" /></td>
     <td width="50%" valign="top">
       <h3>Widgets</h3>
-      36 to choose from, including clocks, weather, music, system stats, prices and photos. Drag them anywhere on your desktop, pull a corner to resize, and use the guide lines to centre them.
+      39 to choose from, including clocks, weather, music with its cover, quick icons, system stats, prices and photos. Drag them anywhere on your desktop, pull a corner to resize, and use the guide lines to centre them.
     </td>
   </tr>
   <tr>

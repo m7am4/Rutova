@@ -65,6 +65,7 @@ windows = { workspace = true, features = [
   "Win32_UI_WindowsAndMessaging",
   "Foundation",
   "Foundation_Collections",
+  "Media",
   "Media_Control",
   "Storage_Streams",
 ] }

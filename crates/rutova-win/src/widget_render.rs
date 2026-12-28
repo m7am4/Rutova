@@ -6,7 +6,7 @@ use crate::strings::to_wide;
 use crate::telemetry::NetAdapterInfo;
 use crate::widget_providers::{
     format_uptime, AudioState, DisplayInfo, DriveUsage, HardwareSpecs, MediaSessionInfo,
-    PowerAndBtSnapshot, SparklineHistory, SpotlightResult, TickerQuote, WeatherData, SPECTRUM_BANDS,
+    PowerAndBtSnapshot, RepeatMode, SparklineHistory, SpotlightResult, TickerQuote, WeatherData, SPECTRUM_BANDS,
 };
 use rutova_core::taskbar_hud::TelemetrySample;
 use rutova_core::widgets::{
@@ -159,9 +159,23 @@ pub enum WidgetAction {
     MediaPrev,
     MediaPlayPause,
     MediaNext,
+    MediaShuffle,
+    MediaRepeat,
+    Quick(QuickIcon),
     SparklineCycle,
     OpenDrive(String),
     PingRefresh,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuickIcon {
+    Computer,
+    Power,
+    ScreenOff,
+    Browser,
+    Sound,
+    Bin,
+    Settings,
 }
 
 #[derive(Clone, Debug)]
@@ -210,6 +224,7 @@ pub struct WidgetRenderData<'a> {
     pub weather: Option<&'a WeatherData>,
     pub tickers: &'a [TickerQuote],
     pub media: &'a MediaSessionInfo,
+    pub cover: Option<&'a Arc<Still>>,
     pub spectrum: &'a [f32; SPECTRUM_BANDS],
     pub spectrum_active: bool,
     pub focus_elapsed_sec: u32,
@@ -1443,6 +1458,10 @@ pub fn render_widget(
         "tile_rings" => render_tile_rings(c, inst, w, h, data, &pal),
         "tile_photo" => render_tile_photo(c, inst, w, h, data, &pal, &mut hits),
 
+        "greeting_clock" => render_greeting_clock(c, inst, w, h, data, &pal),
+        "music_card" => render_music_card(c, inst, w, h, data, &pal, &mut hits),
+        "icon_row" => render_icon_row(c, inst, w, h, data, &pal, &mut hits),
+
         "mond_clock" => render_mond_clock(c, inst, w, h, data, &pal),
         "valli_clock" => render_valli_clock(c, inst, w, h, data, &pal),
         "glass_pill_clock" => render_glass_pill_clock(c, inst, w, h, data, &pal),
@@ -1609,6 +1628,307 @@ fn render_tile_photo(
         tile_line(c, "No picture yet", w, h, 0.5, 0.095, false, pal);
     }
     hits.push(HitZone::new(0.0, 0.0, w, h, WidgetAction::PhotoNext));
+}
+
+// ---------- Greeting, music card and quick icons ----------
+
+fn render_greeting_clock(
+    c: &mut PremulWidgetCanvas,
+    inst: &WidgetInstance,
+    w: f32,
+    h: f32,
+    data: &WidgetRenderData<'_>,
+    pal: &Palette,
+) {
+    draw_surface(c, inst, w, h, 28.0, data);
+    const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    const MONTHS: [&str; 12] = [
+        "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November",
+        "December",
+    ];
+    let greeting = match data.hour24 {
+        5..=11 => "Good morning",
+        12..=16 => "Good afternoon",
+        17..=21 => "Good evening",
+        _ => "Good night",
+    };
+    let (_, _, time, half) = format_hm(data.hour24, data.minute, &inst.param);
+    let time = if half.is_empty() { time } else { format!("{} {half}", time.trim_start_matches('0')) };
+    let month = MONTHS[(data.month.saturating_sub(1) % 12) as usize];
+    let date = format!("{} {month}  ·  {time}", data.day);
+    let song = data.media.playing && !data.media.title.is_empty();
+
+    let left = 22.0;
+    let wide = w - left * 2.0;
+    let top = if song { 18.0 } else { 46.0 };
+    let mut line = |text: &str, y: f32, tall: f32, size: f32, weight: u8, ink: u32| {
+        c.draw_text(
+            text, left, top + y, wide, tall, FontFamilyKind::Ui, size, weight, AlignKind::Left, ink, 1.0, pal.halo,
+        );
+    };
+    let soft = if pal.halo { pal.ink } else { pal.sub_ink };
+    line(greeting, 0.0, 26.0, 18.0, 2, soft);
+    line(DAYS[(data.dow % 7) as usize], 24.0, 72.0, 54.0, 3, pal.ink);
+    line(&date, 98.0, 30.0, 20.0, 2, pal.ink);
+    if song {
+        line("You're listening to", 146.0, 20.0, 13.0, 1, soft);
+        line(&song_line(&data.media.title, &data.media.artist), 166.0, 26.0, 16.0, 2, pal.ink);
+    }
+}
+
+fn song_line(title: &str, artist: &str) -> String {
+    if artist.is_empty() { title.to_string() } else { format!("{title}  ·  {artist}") }
+}
+
+fn render_music_card(
+    c: &mut PremulWidgetCanvas,
+    inst: &WidgetInstance,
+    w: f32,
+    h: f32,
+    data: &WidgetRenderData<'_>,
+    pal: &Palette,
+    hits: &mut Vec<HitZone>,
+) {
+    draw_surface(c, inst, w, h, 26.0, data);
+    let color = signal_col(pal);
+    let pad = 14.0;
+    let wide = w - pad * 2.0;
+
+    if let Some(cover) = data.cover {
+        c.draw_still_filling(cover, pad, pad, wide, wide, 16.0);
+    } else {
+        c.fill_rr(pad, pad, wide, wide, 16.0, pal.ink, 0.08);
+        draw_note(c, w / 2.0, pad + wide / 2.0, 2.4, pal.sub_ink);
+    }
+
+    const BARS: usize = 16;
+    let middle = pad + wide + 25.0;
+    let step = wide / BARS as f32;
+    for bar in 0..BARS {
+        let part = &data.spectrum[bar * SPECTRUM_BANDS / BARS..(bar + 1) * SPECTRUM_BANDS / BARS];
+        let loud = if data.spectrum_active { part.iter().copied().fold(0.0, f32::max).clamp(0.0, 1.0) } else { 0.0 };
+        let tall = 4.0 + loud * 22.0;
+        let x = pad + (bar as f32 + 0.5) * step - 2.0;
+        c.fill_rr(x, middle - tall / 2.0, 4.0, tall, 2.0, color, if data.spectrum_active { 1.0 } else { 0.35 });
+    }
+
+    let media = data.media;
+    let named = media.active && !media.title.is_empty();
+    let quiet = if inst.param.trim().is_empty() { "Nothing playing" } else { inst.param.trim() };
+    let title = if named { media.title.as_str() } else { quiet };
+    let mut line = |text: &str, y: f32, size: f32, weight: u8, ink: u32| {
+        c.draw_text(
+            text, pad, y, wide, size * 1.6, FontFamilyKind::Ui, size, weight, AlignKind::Center, ink, 1.0, pal.halo,
+        );
+    };
+    line(title, 248.0, 16.0, 2, pal.ink);
+    if named {
+        line(&media.artist, 272.0, 13.0, 1, pal.sub_ink);
+    }
+
+    let bar_y = 303.0;
+    c.fill_rr(pad, bar_y, wide, 4.0, 2.0, pal.ink, 0.16);
+    if named && media.progress > 0.0 {
+        c.fill_rr(pad, bar_y, (wide * media.progress).max(4.0), 4.0, 2.0, color, 1.0);
+    }
+
+    let buttons = [
+        (WidgetAction::MediaShuffle, media.shuffle.is_some()),
+        (WidgetAction::MediaPrev, true),
+        (WidgetAction::MediaPlayPause, true),
+        (WidgetAction::MediaNext, true),
+        (WidgetAction::MediaRepeat, media.repeat.is_some()),
+    ];
+    let cell = wide / buttons.len() as f32;
+    let cy = 337.0;
+    for (index, (action, works)) in buttons.into_iter().enumerate() {
+        let x = pad + index as f32 * cell;
+        let cx = x + cell / 2.0;
+        let over = works && pt_in_rect(data.hover_pt, x, cy - 21.0, cell, 42.0);
+        if index == 2 {
+            c.fill_circle(cx, cy, if over { 20.0 } else { 19.0 }, pal.ink, 1.0);
+            let inside = if is_light_ink(pal) { 0x1C1C1F } else { 0xFFFFFF };
+            if media.playing {
+                draw_icon_pause(c, cx, cy, inside, 1.0);
+            } else {
+                draw_icon_play(c, cx, cy, inside, 1.0);
+            }
+        } else {
+            if over {
+                c.fill_circle(cx, cy, 16.0, pal.ink, 0.12);
+            }
+            match index {
+                0 => draw_shuffle(c, cx, cy, pal.ink, button_strength(media.shuffle)),
+                1 => draw_skip(c, cx, cy, -1.0, pal.ink),
+                3 => draw_skip(c, cx, cy, 1.0, pal.ink),
+                _ => {
+                    let on = media.repeat.map(|mode| mode != RepeatMode::Off);
+                    draw_repeat(c, cx, cy, pal.ink, button_strength(on), media.repeat == Some(RepeatMode::Song));
+                }
+            }
+        }
+        if works {
+            hits.push(HitZone::new(x, cy - 21.0, cell, 42.0, action));
+        }
+    }
+}
+
+/// On, off, or not offered by the player.
+fn button_strength(on: Option<bool>) -> f32 {
+    match on {
+        Some(true) => 1.0,
+        Some(false) => 0.50,
+        None => 0.18,
+    }
+}
+
+fn draw_note(c: &PremulWidgetCanvas, cx: f32, cy: f32, s: f32, rgb: u32) {
+    c.fill_circle(cx - 4.0 * s, cy + 6.0 * s, 3.0 * s, rgb, 1.0);
+    c.fill_circle(cx + 6.0 * s, cy + 4.0 * s, 3.0 * s, rgb, 1.0);
+    let points = [(-1.8, 6.0), (-1.8, -6.5), (8.2, -8.5), (8.2, 4.0)];
+    let points = points.map(|(x, y)| Vector2 { X: cx + x * s, Y: cy + y * s });
+    c.stroke_polyline(&points, false, rgb, 1.0, 1.7 * s);
+}
+
+/// `way` is 1 for the next song and -1 for the one before.
+fn draw_skip(c: &PremulWidgetCanvas, cx: f32, cy: f32, way: f32, rgb: u32) {
+    let at = |x: f32, y: f32| Vector2 { X: cx + x * way, Y: cy + y };
+    c.fill_polygon(&[at(4.0, 0.0), at(-6.5, -6.5), at(-6.5, 6.5)], rgb, 1.0);
+    c.fill_rr(cx + 5.5 * way - 1.2, cy - 6.3, 2.4, 12.6, 1.0, rgb, 1.0);
+}
+
+fn draw_shuffle(c: &PremulWidgetCanvas, cx: f32, cy: f32, rgb: u32, alpha: f32) {
+    let at = |x: f32, y: f32| Vector2 { X: cx + x, Y: cy + y };
+    c.stroke_polyline(&[at(-7.5, 4.0), at(-4.0, 4.0), at(2.0, -4.0), at(6.5, -4.0)], false, rgb, alpha, 1.6);
+    c.stroke_polyline(&[at(-7.5, -4.0), at(-4.0, -4.0), at(-2.4, -1.9)], false, rgb, alpha, 1.6);
+    c.stroke_polyline(&[at(0.4, 1.9), at(2.0, 4.0), at(6.5, 4.0)], false, rgb, alpha, 1.6);
+    for y in [-4.0, 4.0] {
+        c.stroke_polyline(&[at(4.8, y - 2.4), at(7.4, y), at(4.8, y + 2.4)], false, rgb, alpha, 1.6);
+    }
+}
+
+fn draw_repeat(c: &mut PremulWidgetCanvas, cx: f32, cy: f32, rgb: u32, alpha: f32, one: bool) {
+    let at = |x: f32, y: f32| Vector2 { X: cx + x, Y: cy + y };
+    c.stroke_polyline(&[at(-7.0, 0.5), at(-7.0, -4.0), at(5.5, -4.0)], false, rgb, alpha, 1.6);
+    c.stroke_polyline(&[at(7.0, -0.5), at(7.0, 4.0), at(-5.5, 4.0)], false, rgb, alpha, 1.6);
+    c.stroke_polyline(&[at(3.6, -6.4), at(6.0, -4.0), at(3.6, -1.6)], false, rgb, alpha, 1.6);
+    c.stroke_polyline(&[at(-3.6, 6.4), at(-6.0, 4.0), at(-3.6, 1.6)], false, rgb, alpha, 1.6);
+    if one {
+        c.draw_text(
+            "1", cx - 6.0, cy - 6.0, 12.0, 12.0, FontFamilyKind::Ui, 8.0, 3, AlignKind::Center, rgb, alpha, false,
+        );
+    }
+}
+
+pub const QUICK_ICONS: [QuickIcon; 7] = [
+    QuickIcon::Computer,
+    QuickIcon::Power,
+    QuickIcon::ScreenOff,
+    QuickIcon::Browser,
+    QuickIcon::Sound,
+    QuickIcon::Bin,
+    QuickIcon::Settings,
+];
+
+fn render_icon_row(
+    c: &mut PremulWidgetCanvas,
+    inst: &WidgetInstance,
+    w: f32,
+    h: f32,
+    data: &WidgetRenderData<'_>,
+    pal: &Palette,
+    hits: &mut Vec<HitZone>,
+) {
+    draw_surface(c, inst, w, h, 20.0, data);
+    let (left, cell) = (10.0, 44.0);
+    let cy = h / 2.0;
+    for (index, icon) in QUICK_ICONS.into_iter().enumerate() {
+        let x = left + index as f32 * cell;
+        if pt_in_rect(data.hover_pt, x, 0.0, cell, h) {
+            c.fill_rr(x + 2.0, cy - 20.0, cell - 4.0, 40.0, 12.0, pal.ink, 0.12);
+        }
+        draw_quick_icon(c, icon, x + cell / 2.0, cy, pal.ink);
+        hits.push(HitZone::new(x, 0.0, cell, h, WidgetAction::Quick(icon)));
+    }
+    let x = left + cell * QUICK_ICONS.len() as f32 + 6.0;
+    let text = if inst.param.trim().is_empty() { power_words(data.power) } else { inst.param.trim().to_string() };
+    c.draw_text(
+        &text, x, 0.0, w - x - 14.0, h, FontFamilyKind::Ui, 14.0, 2, AlignKind::Center, pal.ink, 1.0, pal.halo,
+    );
+}
+
+fn power_words(power: &PowerAndBtSnapshot) -> String {
+    if power.has_battery && (power.charging || !power.ac_online) {
+        format!("{}%", power.battery_pct)
+    } else {
+        "Plugged in".into()
+    }
+}
+
+fn draw_quick_icon(c: &PremulWidgetCanvas, icon: QuickIcon, cx: f32, cy: f32, rgb: u32) {
+    const LINE: f32 = 1.8;
+    let at = |x: f32, y: f32| Vector2 { X: cx + x, Y: cy + y };
+    let path = |points: &[Vector2], closed: bool| c.stroke_polyline(points, closed, rgb, 1.0, LINE);
+    match icon {
+        QuickIcon::Computer => {
+            c.stroke_rr(cx - 9.5, cy - 8.5, 19.0, 13.0, 2.5, rgb, 1.0, LINE);
+            path(&[at(0.0, 4.5), at(0.0, 8.5)], false);
+            path(&[at(-4.5, 8.5), at(4.5, 8.5)], false);
+        }
+        QuickIcon::Power => {
+            c.draw_arc(cx, cy + 0.5, 8.5, 38.0, 284.0, rgb, 1.0, LINE);
+            path(&[at(0.0, -9.5), at(0.0, -0.5)], false);
+        }
+        QuickIcon::ScreenOff => {
+            let tip = |degrees: f32| {
+                let (sin, cos) = (degrees * PI / 180.0).sin_cos();
+                at(-0.5 + 9.0 * cos, 0.5 + 9.0 * sin)
+            };
+            let mut points: Vec<Vector2> = (0..=24).map(|step| tip(-5.0 + 280.0 * step as f32 / 24.0)).collect();
+            let (from, to) = (tip(275.0), tip(-5.0));
+            let middle = Vector2 { X: (from.X + to.X) / 2.0, Y: (from.Y + to.Y) / 2.0 };
+            let half = Vector2 { X: from.X - middle.X, Y: from.Y - middle.Y };
+            points.extend((1..24).map(|step| {
+                let (sin, cos) = (step as f32 / 24.0 * PI).sin_cos();
+                Vector2 { X: middle.X + half.X * cos + half.Y * sin, Y: middle.Y + half.Y * cos - half.X * sin }
+            }));
+            path(&points, true);
+        }
+        QuickIcon::Browser => {
+            c.stroke_circle(cx, cy, 9.0, rgb, 1.0, LINE);
+            path(&[at(-9.0, 0.0), at(9.0, 0.0)], false);
+            let round: Vec<Vector2> = (0..28)
+                .map(|step| (step as f32 / 28.0 * 2.0 * PI).sin_cos())
+                .map(|(sin, cos)| at(4.0 * cos, 9.0 * sin))
+                .collect();
+            path(&round, true);
+        }
+        QuickIcon::Sound => {
+            c.draw_arc(cx, cy, 8.5, 270.0, 180.0, rgb, 1.0, LINE);
+            c.fill_rr(cx - 9.5, cy - 0.5, 5.0, 9.0, 2.2, rgb, 1.0);
+            c.fill_rr(cx + 4.5, cy - 0.5, 5.0, 9.0, 2.2, rgb, 1.0);
+        }
+        QuickIcon::Bin => {
+            path(&[at(-8.0, -6.0), at(8.0, -6.0)], false);
+            path(&[at(-3.0, -6.0), at(-3.0, -9.0), at(3.0, -9.0), at(3.0, -6.0)], false);
+            path(&[at(-6.2, -6.0), at(-5.2, 9.0), at(5.2, 9.0), at(6.2, -6.0)], false);
+            path(&[at(-1.9, -2.0), at(-1.7, 5.0)], false);
+            path(&[at(1.9, -2.0), at(1.7, 5.0)], false);
+        }
+        QuickIcon::Settings => {
+            const TEETH: usize = 8;
+            let mut points = Vec::with_capacity(TEETH * 4);
+            for tooth in 0..TEETH {
+                let middle = tooth as f32 * 360.0 / TEETH as f32;
+                for (away, radius) in [(-13.5, 7.0), (-8.5, 9.6), (8.5, 9.6), (13.5, 7.0)] {
+                    let angle: f32 = (middle + away) * PI / 180.0;
+                    points.push(at(radius * angle.cos(), radius * angle.sin()));
+                }
+            }
+            path(&points, true);
+            c.stroke_circle(cx, cy, 3.0, rgb, 1.0, LINE);
+        }
+    }
 }
 
 // ---------- Custom Vector Icons (Zero Raw Emoji/Unicode Boxes) ----------
