@@ -447,7 +447,7 @@ pub const WIDGET_CATALOG: &[WidgetCatalogEntry] = &[
         default_surface: "glass",
         default_accent: 0xF5F5F7,
         default_param: "Explorer=explorer.exe|Browser=https://google.com|Terminal=wt.exe|Notepad=notepad.exe|Calc=calc.exe",
-        param_label: "Apps, as Name=Path, with | between",
+        param_label: "Apps in the dock",
         summary: "Your favourite apps in a row",
         interactive: true,
     },
@@ -1344,6 +1344,19 @@ pub struct DockEntry {
     pub target: String,
 }
 
+pub const MAX_DOCK_ENTRIES: usize = 8;
+
+/// The apps of a dock as they are saved, `|` alone for an empty one.
+pub fn format_dock_entries(entries: &[DockEntry]) -> String {
+    let plain = |label: &str| label.replace(['=', '|'], " ").trim().to_string();
+    let parts: Vec<String> = entries.iter().map(|one| format!("{}={}", plain(&one.label), one.target)).collect();
+    if parts.is_empty() {
+        "|".into()
+    } else {
+        parts.join("|")
+    }
+}
+
 pub fn parse_dock_entries(param: &str) -> Vec<DockEntry> {
     let source = if param.trim().is_empty() {
         "Explorer=explorer.exe|Browser=https://google.com|Terminal=wt.exe|Notepad=notepad.exe|Calc=calc.exe"
@@ -1374,7 +1387,7 @@ pub fn parse_dock_entries(param: &str) -> Vec<DockEntry> {
                 target: part.into(),
             });
         }
-        if out.len() >= 8 {
+        if out.len() >= MAX_DOCK_ENTRIES {
             break;
         }
     }
@@ -1549,6 +1562,15 @@ pub fn format_math_result(v: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dock_is_read_back_as_it_was_saved() {
+        let one = |label: &str, target: &str| DockEntry { label: label.into(), target: target.into() };
+        let apps = vec![one("Code", "shell:AppsFolder\\Microsoft.Code"), one("Site", "https://a.com/?q=1")];
+        assert_eq!(parse_dock_entries(&format_dock_entries(&apps)), apps);
+        assert_eq!(format_dock_entries(&[one("a=b|c", "x.exe")]), "a b c=x.exe");
+        assert!(parse_dock_entries(&format_dock_entries(&[])).is_empty());
+    }
 
     #[test]
     fn choices_include_what_the_widget_starts_with() {

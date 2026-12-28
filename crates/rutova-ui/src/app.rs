@@ -94,6 +94,8 @@ use windows::{core::BOOL, Win32::Foundation::COLORREF};
 
 #[path = "app_accessibility.rs"]
 mod accessibility;
+#[path = "app_picker.rs"]
+mod app_picker;
 #[path = "search_page.rs"]
 mod search_page;
 #[path = "reset.rs"]
@@ -700,6 +702,7 @@ struct App {
     looking: bool,
     update_step: Arc<Mutex<render::UpdateStep>>,
     update_stop: Arc<AtomicBool>,
+    picker: Option<app_picker::Picker>,
     update_modal_open: bool,
     update_modal_hover: i32,
     update_modal_pressed: i32,
@@ -816,6 +819,10 @@ fn decode_char(unit: u16, pending_high: &mut Option<u16>) -> Option<char> {
     }
     *pending_high = None;
     char::from_u32(u32::from(unit))
+}
+
+fn dock_index(widgets: &WidgetsSettings, uid: &str) -> Option<usize> {
+    widgets.widgets.iter().position(|widget| widget.uid == uid && widget.kind == "app_dock")
 }
 
 fn clean_pasted_text(raw: &str, limit: usize) -> String {
@@ -1086,6 +1093,7 @@ impl App {
             looking: false,
             update_step: Arc::new(Mutex::new(render::UpdateStep::Ready)),
             update_stop: Arc::default(),
+            picker: None,
             update_modal_open: false,
             update_modal_hover: 0,
             update_modal_pressed: 0,
@@ -1433,7 +1441,7 @@ fn control_specs() -> Vec<(Kind, &'static str, i32)> {
         (Kind::Combo, "", HOTKEY_SCHEME_COMBO),
         (Kind::Edit, "", PAUSE_APPS_EDIT),
         (Kind::Button, "Save", PAUSE_APPS_SAVE),
-        (Kind::Button, "Examples", PAUSE_APPS_CYCLE),
+        (Kind::Button, "Choose apps", PAUSE_APPS_CYCLE),
         (Kind::Combo, "", AUTO_SWITCH_MODE),
         (Kind::Combo, "", AUTO_SWITCH_HOURS),
         (Kind::Combo, "", AUTO_SWITCH_NIGHT_HOUR),
@@ -1825,7 +1833,7 @@ impl App {
             (HOTKEY_SCHEME_COMBO, "Keys to hold for a shortcut"),
             (PAUSE_APPS_EDIT, "Apps that pause the wallpaper"),
             (PAUSE_APPS_SAVE, "Save the list of apps"),
-            (PAUSE_APPS_CYCLE, "Fill in example apps"),
+            (PAUSE_APPS_CYCLE, "Choose apps that pause the wallpaper"),
             (AUTO_SWITCH_MODE, "Change the wallpaper by itself"),
             (AUTO_SWITCH_HOURS, "Day starts at"),
             (AUTO_SWITCH_NIGHT_HOUR, "Night starts at"),
@@ -2317,14 +2325,15 @@ impl App {
                 }
             }
         };
+        let dock = kind == "app_dock";
         let typed = choices.is_empty();
         let edit_end = if browse { reset.x - 90.0 } else { reset.x - 6.0 };
-        show(EDT_WGT_PARAM, typed, Rect::new(left.x, left.y, edit_end - left.x, left.h), None);
+        show(EDT_WGT_PARAM, typed && !dock, Rect::new(left.x, left.y, edit_end - left.x, left.h), None);
         show(
             BTN_WGT_PARAM_BROWSE,
             typed && browse,
-            Rect::new(reset.x - 84.0, reset.y, 78.0, reset.h),
-            None,
+            if dock { Rect::new(left.x, left.y, reset.x - 6.0 - left.x, left.h) } else { Rect::new(reset.x - 84.0, reset.y, 78.0, reset.h) },
+            Some(if dock { "Choose apps" } else { "Browse…" }),
         );
         show(BTN_WGT_PARAM_RESET, typed, reset, None);
         let w = (reset.right() - left.x + 5.0) / choices.len().max(1) as f32;
@@ -2497,6 +2506,7 @@ impl App {
         let mut camera = false;
         for (id, row, part) in self.motion.step(seconds) {
             match part {
+                Part::Scroll if id == app_picker::PICKER => self.picker_glides(),
                 Part::Scroll if id == self.page => {
                     self.repaint_area(self.viewport(if row == 1 { Pane::Right } else { Pane::Center }));
                     if self.popup != 0 {
@@ -3780,7 +3790,10 @@ impl App {
         if let Some(widget) = self.control_mut(SLD_RADIAL_DWELL) {
             widget.enabled = available && rw_dwell;
         }
-        for id in [BTN_RADIAL_ADD_APP, BTN_RADIAL_ADD_FOLDER, CMB_RADIAL_ADD_PRESET] {
+        if let Some(widget) = self.control_mut(BTN_RADIAL_ADD_APP) {
+            widget.enabled = available;
+        }
+        for id in [BTN_RADIAL_ADD_FOLDER, CMB_RADIAL_ADD_PRESET] {
             if let Some(widget) = self.control_mut(id) {
                 widget.enabled = available && rw_count < MAX_RADIAL_ITEMS;
             }
@@ -4260,7 +4273,7 @@ impl App {
             }
         }
         if let Some(widget) = self.control_mut(PAUSE_APPS_CYCLE) {
-            widget.text = "Examples".into();
+            widget.text = "Choose apps".into();
         }
         let mode_sel = match self.settings.behavior.auto_switch_mode.as_str() {
             "theme" => 1,
@@ -5560,6 +5573,7 @@ impl App {
                     self.canvas.unclip();
                 }
             }
+            self.paint_picker();
             if self.update_modal_open {
                 let step = self.update_step();
                 if let Some(info) = &self.available_update {
@@ -6174,6 +6188,7 @@ impl App {
                     self.update_modal_hover = 0;
                     self.repaint();
                 }
+                self.picker_left();
                 LRESULT(0)
             }
             WM_SETCURSOR if (l.0 & 0xFFFF) as u32 == HTCLIENT => {
@@ -6369,6 +6384,10 @@ impl App {
                 self.take_seen();
                 LRESULT(0)
             }
+            app_picker::APPS_MESSAGE => {
+                self.take_apps();
+                LRESULT(0)
+            }
             RECORDED_KEY => {
                 if self.search.recording {
                     self.search_record_key(w.0 as u32, rutova_win::key_recorder::modifiers(l.0 as usize));
@@ -6377,6 +6396,7 @@ impl App {
             }
             OPEN_PAGE => {
                 if (0..layout::PAGE_COUNT as usize).contains(&w.0) {
+                    self.close_picker();
                     self.activate(TAB_WALLPAPER + w.0 as i32, BN_CLICKED);
                 }
                 LRESULT(0)
@@ -7212,7 +7232,7 @@ impl App {
     /// The second of two quick clicks.
     fn double_click(&mut self, x: f32, y: f32) {
         let id = self.hit(x, y);
-        if self.popup == 0 && !self.update_modal_open {
+        if self.popup == 0 && !self.update_modal_open && self.picker.is_none() {
             if id == LIBRARY_LIST || id == LST_WGT_CATALOG {
                 self.activate(id, LBN_DBLCLK);
                 return;
@@ -7258,6 +7278,10 @@ impl App {
                 }
                 self.repaint();
             }
+            return;
+        }
+        if self.picker.is_some() {
+            self.picker_pointer(message, x, y);
             return;
         }
         if message == WM_MOUSEMOVE {
@@ -7508,6 +7532,10 @@ impl App {
             }
             return;
         }
+        if self.picker.is_some() {
+            self.picker_key(key);
+            return;
+        }
         let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
         if ctrl {
             let step = match key {
@@ -7730,6 +7758,14 @@ impl App {
     }
 
     fn character(&mut self, unit: u16) {
+        if self.picker.is_some() && !self.update_modal_open {
+            if unsafe { GetKeyState(VK_CONTROL.0 as i32) } >= 0 {
+                if let Some(letter) = decode_char(unit, &mut self.pending_high_surrogate) {
+                    self.picker_character(letter);
+                }
+            }
+            return;
+        }
         let Some(widget) = self.control(self.focused).cloned() else {
             return;
         };
@@ -7784,6 +7820,10 @@ impl App {
 
     fn wheel(&mut self, w: WPARAM, l: LPARAM) {
         if self.update_modal_open {
+            return;
+        }
+        if self.picker.is_some() {
+            self.picker_wheel(i32::from(((w.0 >> 16) & 0xFFFF) as u16 as i16));
             return;
         }
         let mut point = POINT {
@@ -8355,10 +8395,7 @@ impl App {
             return true;
         }
         if id == BTN_RADIAL_ADD_APP {
-            if let Some(path) = self.choose_radial_app() {
-                let name = Path::new(&path).file_stem().and_then(|s| s.to_str()).unwrap_or("App");
-                self.add_to_wheel("app", name.trim(), &path);
-            }
+            self.open_picker(app_picker::Purpose::Wheel);
             return true;
         }
         if id == BTN_RADIAL_ADD_FOLDER {
@@ -8536,27 +8573,15 @@ impl App {
         if id == BTN_WGT_PARAM_BROWSE {
             if let Some(idx) = self.selected_widget_index() {
                 let kind = self.widgets.widgets[idx].kind.clone();
-                let picked = if picks_picture(&kind) {
-                    self.choose_widget_image()
-                } else if kind == "app_dock" {
-                    self.choose_radial_app()
-                } else {
-                    None
-                };
+                if kind == "app_dock" {
+                    let uid = self.widgets.widgets[idx].uid.clone();
+                    self.open_picker(app_picker::Purpose::Dock(uid));
+                    return true;
+                }
+                let picked = if picks_picture(&kind) { self.choose_widget_image() } else { None };
                 if let Some(path) = picked {
                     if let Some(w) = self.widgets.widgets.get_mut(idx) {
-                        if picks_picture(&kind) {
-                            w.param = path;
-                        } else {
-                            let combined = if w.param.trim().is_empty() {
-                                path
-                            } else {
-                                format!("{}, {}", w.param.trim(), path)
-                            };
-                            if combined.len() <= 260 {
-                                w.param = combined;
-                            }
-                        }
+                        w.param = path;
                         self.wgt_loaded_uid.clear();
                         self.widgets_changed();
                     }
@@ -8591,30 +8616,8 @@ impl App {
             return true;
         }
         if id == PAUSE_APPS_CYCLE {
-            const PRESETS: [&str; 4] = [
-                "",
-                "obs64.exe, blender.exe, premiere.exe",
-                "obs64.exe, blender.exe, premiere.exe, davinciresolve.exe, afterfx.exe",
-                "code.exe, devenv.exe, obs64.exe",
-            ];
-            let current = format_pause_apps_csv(&self.settings.behavior.pause_apps);
-            let idx = PRESETS
-                .iter()
-                .position(|&p| p.eq_ignore_ascii_case(&current))
-                .map(|i| (i + 1) % PRESETS.len())
-                .unwrap_or(1);
-            self.settings.behavior.pause_apps = parse_pause_apps_csv(PRESETS[idx]);
-            let next_csv = format_pause_apps_csv(&self.settings.behavior.pause_apps);
-            if let Some(widget) = self.control_mut(PAUSE_APPS_EDIT) {
-                widget.text = next_csv;
-                widget.select_all = false;
-            }
-            self.set_controls();
-            self.save();
-            if self.running {
-                self.job("settings", false);
-            }
-            self.repaint();
+            self.commit_pause_apps();
+            self.open_picker(app_picker::Purpose::Pause);
             return true;
         }
         if id == SET_DAY_WALLPAPER || id == SET_NIGHT_WALLPAPER {
@@ -9023,13 +9026,14 @@ impl App {
         self.widgets_changed();
     }
 
-    fn choose_radial_app(&self) -> Option<String> {
+    /// Shortcuts lead to their program when `follow` is set.
+    fn choose_radial_app(&self, follow: bool) -> Option<String> {
         let mut buffer = vec![0u16; 1024];
         let filter: Vec<u16> =
             "Applications & Shortcuts\0*.exe;*.lnk;*.bat;*.cmd\0All files\0*.*\0\0"
                 .encode_utf16()
                 .collect();
-        let title = to_wide("Choose an application or shortcut for the app wheel");
+        let title = to_wide("Choose an app or shortcut");
         let mut dialog = OPENFILENAMEW {
             lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
             hwndOwner: self.window,
@@ -9040,6 +9044,9 @@ impl App {
             Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NODEREFERENCELINKS | OFN_EXPLORER,
             ..Default::default()
         };
+        if follow {
+            dialog.Flags &= !OFN_NODEREFERENCELINKS;
+        }
         if !unsafe { GetOpenFileNameW(&mut dialog) }.as_bool() {
             return None;
         }
@@ -11049,6 +11056,11 @@ impl App {
             {
                 self.update_modal_open = true;
             }
+        }
+        match std::env::var("RUTOVA_CAPTURE_PICKER").as_deref() {
+            Ok("wheel") => self.open_picker(app_picker::Purpose::Wheel),
+            Ok("pause") => self.open_picker(app_picker::Purpose::Pause),
+            _ => {}
         }
         self.place();
     }

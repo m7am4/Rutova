@@ -8,7 +8,7 @@ use crate::motion::mix;
 use crate::render::Component;
 
 pub(crate) const TILE: u32 = 0x414145;
-const TILE_LIT: u32 = 0x525257;
+pub(crate) const TILE_LIT: u32 = 0x525257;
 const TILE_OFF: u32 = 0x343438;
 pub(crate) const CARD: u32 = 0x1C1C1F;
 pub(crate) const HOLLOW: u32 = 0x121214;

@@ -1,5 +1,6 @@
 //! Safe shell action resolution, real 48px icon extraction (`SHGetImageList` + `SHGetFileInfoW`), premultiplied BGRA conversion, and bounded app launching.
 
+use crate::app_list::{Com, START_APP};
 use crate::imaging::Still;
 use crate::strings::to_wide;
 use rutova_core::radial::{validate_radial_target, RadialItem};
@@ -439,6 +440,10 @@ fn extract_computer_icon() -> Option<Still> {
 }
 
 pub fn extract_icon_for_item(item: &RadialItem) -> Option<Still> {
+    if item.target.starts_with(START_APP) {
+        let _com = Com::new();
+        return item_icon(&item.target, 64);
+    }
     if item.kind == "action" {
         let action = item.target.strip_prefix("action:").unwrap_or(&item.target);
         if action == "thispc" {

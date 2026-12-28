@@ -1,5 +1,6 @@
 //! Windows platform layer.
 
+pub mod app_list;
 pub mod coverage;
 pub mod d2d_shared;
 pub mod desktop;

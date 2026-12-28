@@ -166,7 +166,7 @@ pub struct Component {
     pub knob: f32,
 }
 
-const PURE_BLACK: u32 = 0x000000;
+pub(crate) const PURE_BLACK: u32 = 0x000000;
 const GROUND: u32 = 0x151517;
 const RAISED: u32 = 0x333337;
 const RAISED_LOW: u32 = 0x232326;

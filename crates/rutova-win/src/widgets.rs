@@ -1903,6 +1903,14 @@ fn widget_sample_pixels(
         (now, world) = unsafe { (GetLocalTime(), GetSystemTime()) };
     }
     let music = real.and_then(|real| real.music.as_ref());
+    let dock_icons: Vec<_> = if entry.slug == "app_dock" {
+        PREVIEW_ICONS.with_borrow_mut(|icons| {
+            let apps = parse_dock_entries(&inst.param);
+            apps.iter().map(|app| icons.get_or_load(&dock_entry_to_radial(0, &app.label, &app.target))).collect()
+        })
+    } else {
+        Vec::new()
+    };
 
     let rdata = WidgetRenderData {
         year: i32::from(now.wYear),
@@ -1939,7 +1947,7 @@ fn widget_sample_pixels(
         cal_month: u32::from(now.wMonth),
         photo_caption: real.map_or("Kyoto Dusk", |real| &real.photo.0),
         photo_still: real.and_then(|real| real.photo.1.as_ref()).filter(|_| photo.is_some()).or(photo.as_ref()),
-        dock_icons: &[],
+        dock_icons: &dock_icons,
         spotlight_active: false,
         spotlight_query: "=24*365",
         spotlight_results: if entry.slug == "spotlight_pill" {
@@ -1979,6 +1987,7 @@ fn widget_sample_pixels(
 }
 
 thread_local! {
+    static PREVIEW_ICONS: std::cell::RefCell<IconCache> = std::cell::RefCell::new(IconCache::new());
     static PREVIEW_CANVAS: std::cell::RefCell<Option<PremulWidgetCanvas>> =
         const { std::cell::RefCell::new(None) };
 }

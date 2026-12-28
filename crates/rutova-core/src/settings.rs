@@ -245,13 +245,15 @@ pub fn normalize_pause_app(raw: &str) -> Option<String> {
     Some(lower)
 }
 
+pub const MAX_PAUSE_APPS: usize = 32;
+
 pub fn parse_pause_apps_csv(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for part in text.split([',', ';', '\n', '\r']) {
         if let Some(norm) = normalize_pause_app(part) {
             if !out.contains(&norm) {
                 out.push(norm);
-                if out.len() >= 32 {
+                if out.len() >= MAX_PAUSE_APPS {
                     break;
                 }
             }
