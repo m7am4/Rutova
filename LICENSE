@@ -26,11 +26,9 @@ Copyright (c) 2026 m7am4 (https://github.com/m7am4). All rights reserved.
    If you send a change to this project, you keep your copyright, and you allow
    m7am4 to use, change and publish that change as a part of Rutova.
 
-5. Parts that belong to others
-   Rutova contains parts of an earlier app by another author, used with
-   permission. This license gives no rights to them.
-   Other parts made by others keep their own licenses. See
-   packaging/rust/THIRD_PARTY_NOTICES.md.
+5. Parts made by others
+   Rutova also uses some parts made by others. They keep their own licenses,
+   and this license gives no rights to them.
 
 6. No warranty
    Rutova is provided "as is", without warranty of any kind. As far as the law

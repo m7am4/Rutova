@@ -133,4 +133,4 @@ Turn off **Start menu** on the **Desktop** page, press **Apply to desktop**, the
 
 ---
 
-<sub>© 2026 m7am4. All rights reserved, see the [license](LICENSE). · [Third-party notices](packaging/rust/THIRD_PARTY_NOTICES.md)</sub>
+<sub>© 2026 m7am4. All rights reserved, see the [license](LICENSE).</sub>

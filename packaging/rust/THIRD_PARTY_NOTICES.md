@@ -1,20 +1,24 @@
-# Packaged dependencies
+# Open-source parts in Rutova
 
-This private Rust build does not ship Microsoft Visual C++ runtime DLLs. The
-Rust MSVC targets are linked with the static C runtime, and the package contains
-only the product executables, documentation, installation scripts and the
-package metadata.
+| Crate | Version | License | Repository |
+| --- | --- | --- | --- |
+| proc-macro2 | 1.0.107 | MIT OR Apache-2.0 | https://github.com/dtolnay/proc-macro2 |
+| quote | 1.0.47 | MIT OR Apache-2.0 | https://github.com/dtolnay/quote |
+| syn | 2.0.119 | MIT OR Apache-2.0 | https://github.com/dtolnay/syn |
+| unicode-ident | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 | https://github.com/dtolnay/unicode-ident |
+| windows-collections | 0.3.2 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
+| windows-core | 0.62.2 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
+| windows-future | 0.3.2 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
+| windows-implement | 0.60.2 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
+| windows-interface | 0.59.3 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
+| windows-link | 0.2.1 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
+| windows-numerics | 0.3.1 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
+| windows-result | 0.4.1 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
+| windows-strings | 0.5.1 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
+| windows-threading | 0.2.1 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
+| windows | 0.62.2 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
 
-Windows, Media Foundation, Direct3D 11, Direct2D, DirectWrite, Windows Imaging
-Component and DXGI are operating-system components, not bundled codecs. No
-original video wallpapers or media samples are packaged. The UI screenshots
-depict only the product interface with no wallpaper content.
-
-Rust crates linked by the product are listed with their Cargo metadata licenses
-in RUST_THIRD_PARTY_NOTICES.md. Those components retain their own terms.
-
-The license of the project is in the file LICENSE. It does not cover the parts
-named here, nor the parts of an earlier app that are used with permission.
+The Rust standard library is used under the MIT license or the Apache License 2.0.
 
 The emoji names in the search bar are based on the emoji list of [rich](https://github.com/Textualize/rich), copyright (c) 2020 Will McGugan, used under the MIT licence. The order, the symbols and most search words are our own.
 

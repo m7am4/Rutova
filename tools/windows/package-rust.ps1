@@ -40,7 +40,7 @@ if($SignedDirectory){
         Copy-Item -LiteralPath (Join-Path 'packaging\windows' $name) -Destination (Join-Path $out $name)
     }
 }
-foreach($name in @('README.txt','THIRD_PARTY_NOTICES.md','RUST_THIRD_PARTY_NOTICES.md')){
+foreach($name in @('README.txt','THIRD_PARTY_NOTICES.md')){
     Copy-Item -LiteralPath (Join-Path 'packaging\rust' $name) -Destination (Join-Path $out $name)
 }
 Copy-Item -LiteralPath 'LICENSE' -Destination (Join-Path $out 'LICENSE.txt')
