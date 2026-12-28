@@ -2671,6 +2671,7 @@ impl App {
         let (raw, slot) = (self.window.0 as isize, Arc::clone(&self.seen_pending));
         let widgets = self.widgets.widgets.clone();
         let read = move || {
+            let _com = rutova_win::real_desk::Com::start();
             let ours = !desk_picture.0.is_empty();
             let picture = if ours { Some(PathBuf::from(&desk_picture.0)) } else { rutova_win::real_desk::windows_wallpaper() };
             let fit = if ours { desk_picture.1.clone() } else { rutova_win::real_desk::windows_fit().into() };

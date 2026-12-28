@@ -143,10 +143,11 @@ pub fn windows_colour() -> Option<u32> {
     Some(colour.swap_bytes() >> 8)
 }
 
-pub(crate) struct Com(bool);
+/// Windows reads pictures only on a thread that holds this.
+pub struct Com(bool);
 
 impl Com {
-    pub(crate) fn start() -> Self {
+    pub fn start() -> Self {
         Self(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok())
     }
 }
@@ -508,6 +509,22 @@ mod tests {
         assert_eq!([fit("10"), fit("6"), fit("2"), fit("22"), fit("")], ["fill", "fit", "stretch", "fill", "fill"]);
         assert!(!full_path("%APPDATA%\\a.lnk").contains('%'));
         assert_eq!(full_path("C:\\100%\\a.lnk"), "C:\\100%\\a.lnk");
+    }
+
+    #[test]
+    fn a_picture_can_be_read_on_a_thread_of_its_own() {
+        let path = std::env::temp_dir().join(format!("rutova-thread-{}.png", std::process::id()));
+        let read = {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                let _com = Com::start();
+                crate::imaging::save_png_from_bgra(&[200; 16], 2, 2, &path, 2, 2).unwrap();
+                crate::imaging::read_still(&path, 64, 64).map(|still| (still.width, still.height)).unwrap()
+            })
+            .join()
+        };
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(read.unwrap(), (2, 2));
     }
 
     #[test]
