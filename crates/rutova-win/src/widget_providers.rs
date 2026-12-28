@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::core::{GUID, PCSTR, PCWSTR};
+use windows::Foundation::TypedEventHandler;
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, PROPERTYKEY, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplaySettingsW, GetDC, MonitorFromPoint, ReleaseDC, DEVMODEW, ENUM_CURRENT_SETTINGS, HDC,
@@ -33,7 +34,7 @@ use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
     eCapture, eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator,
     MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
-    AUDCLNT_STREAMFLAGS_LOOPBACK, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDriveStringsW,
@@ -55,6 +56,7 @@ use windows::Win32::System::SystemInformation::{
     GetLogicalProcessorInformation, GetSystemInfo, GetTickCount64, GlobalMemoryStatusEx,
     RelationProcessorCore, MEMORYSTATUSEX, SYSTEM_INFO, SYSTEM_LOGICAL_PROCESSOR_INFORMATION,
 };
+use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
 use windows::Win32::System::Variant::VT_LPWSTR;
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -1966,6 +1968,8 @@ pub struct AudioSpectrumWorker {
     enabled: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     heard: Arc<Heard>,
+    /// Windows rings it when something plays.
+    bell: Option<Arc<OwnedHandle>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -1981,6 +1985,7 @@ impl AudioSpectrumWorker {
             enabled: Arc::new(AtomicBool::new(false)),
             stop: Arc::new(AtomicBool::new(false)),
             heard: Arc::default(),
+            bell: unsafe { CreateEventW(None, false, false, None) }.ok().and_then(OwnedHandle::new).map(Arc::new),
             thread: None,
         }
     }
@@ -1992,14 +1997,18 @@ impl AudioSpectrumWorker {
             let en = self.enabled.clone();
             let st = self.stop.clone();
             let heard = self.heard.clone();
+            let bell = self.bell.clone();
             self.thread = Some(
                 std::thread::Builder::new()
                     .name("rutova-wasapi-fft".into())
-                    .spawn(move || wasapi_loop(en, st, heard))
+                    .spawn(move || wasapi_loop(en, st, heard, bell))
                     .expect("spawn wasapi spectrum"),
             );
         } else if !enable && self.thread.is_some() {
             self.stop.store(true, Ordering::Release);
+            if let Some(bell) = &self.bell {
+                let _ = unsafe { SetEvent(bell.get()) };
+            }
             if let Some(h) = self.thread.take() {
                 let _ = h.join();
             }
@@ -2073,11 +2082,13 @@ fn wasapi_loop(
     enabled: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     heard: Arc<Heard>,
+    bell: Option<Arc<OwnedHandle>>,
 ) {
     let _com = MtaComGuard::enter();
     let mut ring = [0.0f32; 512];
     let mut ring_pos = 0usize;
     let mut smoothed = [0.0f32; SPECTRUM_BANDS];
+    let mut bell = bell;
 
     while !stop.load(Ordering::Acquire) {
         if !enabled.load(Ordering::Acquire) {
@@ -2089,6 +2100,7 @@ fn wasapi_loop(
             &enabled,
             &stop,
             &heard,
+            &mut bell,
             &mut ring,
             &mut ring_pos,
             &mut smoothed,
@@ -2109,6 +2121,7 @@ fn run_wasapi_capture_session(
     enabled: &AtomicBool,
     stop: &AtomicBool,
     heard: &Heard,
+    bell: &mut Option<Arc<OwnedHandle>>,
     ring: &mut [f32; 512],
     ring_pos: &mut usize,
     smoothed: &mut [f32; SPECTRUM_BANDS],
@@ -2143,17 +2156,16 @@ fn run_wasapi_capture_session(
         false
     };
 
-    unsafe {
+    let rings = if bell.is_some() { AUDCLNT_STREAMFLAGS_EVENTCALLBACK } else { 0 };
+    let opened = unsafe {
         client
-            .Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_LOOPBACK,
-                400_000,
-                0,
-                fmt_ptr,
-                None,
-            )
-            .map_err(|_| Error::new("IAudioClient::Initialize"))?;
+            .Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK | rings, 400_000, 0, fmt_ptr, None)
+            .and_then(|()| bell.as_ref().map_or(Ok(()), |bell| client.SetEventHandle(bell.get())))
+    };
+    if opened.is_err() {
+        // The next try looks for sound by itself.
+        *bell = None;
+        return Err(Error::new("IAudioClient::Initialize"));
     }
     let capture: IAudioCaptureClient =
         unsafe { client.GetService() }.map_err(|_| Error::new("GetService IAudioCaptureClient"))?;
@@ -2164,7 +2176,9 @@ fn run_wasapi_capture_session(
     let mut deep = Deep::new(wf.nSamplesPerSec);
 
     while !stop.load(Ordering::Acquire) && enabled.load(Ordering::Acquire) {
-        let mut pkt_frames = unsafe { capture.GetNextPacketSize() }.unwrap_or(0);
+        let next = || unsafe { capture.GetNextPacketSize() }.map_err(|_| Error::new("GetNextPacketSize"));
+        let mut pkt_frames = next()?;
+        let nothing_plays = pkt_frames == 0;
         let mut had_signal = false;
         let (mut power, mut samples_heard) = (0.0f32, 0u32);
 
@@ -2214,7 +2228,7 @@ fn run_wasapi_capture_session(
                 }
             }
             let _ = unsafe { capture.ReleaseBuffer(num_frames) };
-            pkt_frames = unsafe { capture.GetNextPacketSize() }.unwrap_or(0);
+            pkt_frames = next()?;
         }
 
         if had_signal {
@@ -2241,7 +2255,12 @@ fn run_wasapi_capture_session(
                 *smoothed = [0.0; SPECTRUM_BANDS];
                 heard.rest();
             }
-            std::thread::sleep(Duration::from_millis(65));
+            match bell {
+                Some(bell) if nothing_plays => {
+                    unsafe { WaitForSingleObject(bell.get(), 2_000) };
+                }
+                _ => std::thread::sleep(Duration::from_millis(65)),
+            }
         }
     }
     let _ = unsafe { client.Stop() };
@@ -2402,7 +2421,16 @@ struct MediaShared {
     info: MediaSessionInfo,
     cover: Option<Arc<Still>>,
     pending: VecDeque<MediaAction>,
+    news: News,
     stop: bool,
+}
+
+/// What Windows said has changed since the last look.
+#[derive(Clone, Copy, Default)]
+struct News {
+    any: bool,
+    player: bool,
+    song: bool,
 }
 
 pub struct MediaSessionWorker {
@@ -2436,6 +2464,7 @@ impl MediaSessionWorker {
             let changed = s.enabled != enable;
             s.enabled = enable;
             if changed {
+                s.news.any = true;
                 self.shared.1.notify_one();
             }
         }
@@ -2452,7 +2481,12 @@ impl MediaSessionWorker {
     }
 
     pub fn set_cover_wanted(&self, want: bool) {
-        self.shared.0.lock().unwrap().want_cover = want;
+        let mut s = self.shared.0.lock().unwrap();
+        if s.want_cover != want {
+            s.want_cover = want;
+            s.news.any = true;
+            self.shared.1.notify_one();
+        }
     }
 
     pub fn cover(&self) -> Option<Arc<Still>> {
@@ -2501,9 +2535,90 @@ fn repeat_from_windows(mode: windows::Media::MediaPlaybackAutoRepeatMode) -> Rep
     }
 }
 
-fn media_session_loop(shared: Arc<(Mutex<MediaShared>, Condvar)>, gen: Arc<AtomicU64>) {
+type Player = windows::Media::Control::GlobalSystemMediaTransportControlsSession;
+type Players = windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager;
+type Shared = Arc<(Mutex<MediaShared>, Condvar)>;
+
+/// Lets Windows tell when another song or another player comes, instead of asking all the time.
+struct Listening {
+    players: Players,
+    other_player: Option<i64>,
+    player: Option<(Player, [Option<i64>; 3])>,
+}
+
+fn tell(shared: &Shared, player: bool, song: bool) {
+    let mut s = shared.0.lock().unwrap();
+    s.news = News { any: true, player: s.news.player || player, song: s.news.song || song };
+    shared.1.notify_one();
+}
+
+impl Listening {
+    fn start(shared: &Shared) -> Option<Self> {
+        let players = Players::RequestAsync().ok()?.join().ok()?;
+        let told = shared.clone();
+        let handler = TypedEventHandler::new(move |_, _| {
+            tell(&told, true, true);
+            Ok(())
+        });
+        let other_player = players.CurrentSessionChanged(&handler).ok();
+        Some(Self { players, other_player, player: None })
+    }
+
+    fn follow(&mut self, player: &Player, shared: &Shared) {
+        self.leave();
+        let (song, state, time) = (shared.clone(), shared.clone(), shared.clone());
+        let tokens = [
+            player.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
+                tell(&song, false, true);
+                Ok(())
+            })),
+            player.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
+                tell(&state, false, false);
+                Ok(())
+            })),
+            player.TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| {
+                tell(&time, false, false);
+                Ok(())
+            })),
+        ];
+        self.player = Some((player.clone(), tokens.map(|token| token.ok())));
+    }
+
+    fn leave(&mut self) {
+        if let Some((player, [song, state, time])) = self.player.take() {
+            let _ = song.map(|token| player.RemoveMediaPropertiesChanged(token));
+            let _ = state.map(|token| player.RemovePlaybackInfoChanged(token));
+            let _ = time.map(|token| player.RemoveTimelinePropertiesChanged(token));
+        }
+    }
+
+    /// All of them can be told about, so asking now and then is enough.
+    fn hears_all(&self) -> bool {
+        self.other_player.is_some()
+            && self.player.as_ref().is_none_or(|(_, tokens)| tokens.iter().all(Option::is_some))
+    }
+}
+
+impl Drop for Listening {
+    fn drop(&mut self) {
+        self.leave();
+        if let Some(token) = self.other_player {
+            let _ = self.players.RemoveCurrentSessionChanged(token);
+        }
+    }
+}
+
+const MEDIA_TICK: Duration = Duration::from_millis(900);
+const MEDIA_ASK_ANYWAY: Duration = Duration::from_secs(30);
+const MEDIA_LEAST_GAP: Duration = Duration::from_millis(250);
+const VIDEO_LOOK: Duration = Duration::from_secs(3);
+
+fn media_session_loop(shared: Shared, gen: Arc<AtomicU64>) {
     let _com = MtaComGuard::enter();
-    let mut manager: Option<windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager> = None;
+    let mut listening: Option<Listening> = None;
+    let mut asked_at: Option<Instant> = None;
+    let mut looked_at = Instant::now();
+    let mut part = (0i64, 0i64, 0i64);
     let mut cover_song = (String::new(), String::new());
     let mut cover_file: Vec<u8> = Vec::new();
     let mut cover_looks = 0u32;
@@ -2512,7 +2627,7 @@ fn media_session_loop(shared: Arc<(Mutex<MediaShared>, Condvar)>, gen: Arc<Atomi
     let mut video: Option<std::sync::mpsc::Receiver<Arc<Still>>> = None;
 
     loop {
-        let (enabled, want_cover, action) = {
+        let (enabled, want_cover, action, news) = {
             let mut s = shared.0.lock().unwrap();
             if s.stop {
                 return;
@@ -2524,24 +2639,31 @@ fn media_session_loop(shared: Arc<(Mutex<MediaShared>, Condvar)>, gen: Arc<Atomi
                     return;
                 }
             }
+            let gap = asked_at.map_or(MEDIA_LEAST_GAP, |at| at.elapsed());
+            if s.news.any && s.pending.is_empty() && gap < MEDIA_LEAST_GAP {
+                s = shared.1.wait_timeout(s, MEDIA_LEAST_GAP - gap).unwrap().0;
+                if s.stop {
+                    return;
+                }
+            }
             let act = s.pending.pop_front();
-            (s.enabled, s.want_cover, act)
+            (s.enabled, s.want_cover, act, std::mem::take(&mut s.news))
         };
 
         if !enabled {
+            listening = None;
             continue;
         }
 
-        if manager.is_none() {
-            if let Ok(op) = windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager::RequestAsync() {
-                manager = op.join().ok();
-            }
+        if listening.is_none() {
+            listening = Listening::start(&shared);
+            asked_at = None;
         }
 
         if let Some(act) = action {
             let mut handled = false;
-            if let Some(mgr) = &manager {
-                if let Ok(session) = mgr.GetCurrentSession() {
+            if let Some(on) = &listening {
+                if let Ok(session) = on.players.GetCurrentSession() {
                     let res = match act {
                         MediaAction::PlayPause => session.TryTogglePlayPauseAsync().and_then(|o| o.join()),
                         MediaAction::Next => session.TrySkipNextAsync().and_then(|o| o.join()),
@@ -2568,10 +2690,26 @@ fn media_session_loop(shared: Arc<(Mutex<MediaShared>, Condvar)>, gen: Arc<Atomi
             }
         }
 
+        if news.song {
+            cover_looks = COVER_LOOKS;
+        }
+        let ask = news.any
+            || action.is_some()
+            || (want_cover && cover_looks > 0)
+            || !listening.as_ref().is_some_and(Listening::hears_all)
+            || asked_at.is_none_or(|at| at.elapsed() >= MEDIA_ASK_ANYWAY);
         let mut next_info = MediaSessionInfo::default();
         let mut next_cover: Option<Option<Arc<Still>>> = None;
-        if let Some(mgr) = &manager {
-            if let Ok(session) = mgr.GetCurrentSession() {
+        if !ask {
+            next_info = shared.0.lock().unwrap().info.clone();
+            next_info.progress = played_part(part.0, part.1, part.2, windows_now(), next_info.playing);
+        } else if let Some(on) = &mut listening {
+            asked_at = Some(Instant::now());
+            part = (0, 0, 0);
+            if let Ok(session) = on.players.GetCurrentSession() {
+                if news.player || on.player.is_none() {
+                    on.follow(&session, &shared);
+                }
                 next_info.active = true;
                 if let Ok(pb) = session.GetPlaybackInfo() {
                     if let Ok(st) = pb.PlaybackStatus() {
@@ -2602,8 +2740,9 @@ fn media_session_loop(shared: Arc<(Mutex<MediaShared>, Condvar)>, gen: Arc<Atomi
                                 }
                                 (logo_only, asked, video) = (true, false, None);
                             }
-                            if cover_looks > 0 {
+                            if cover_looks > 0 && (cover_looks == COVER_LOOKS || looked_at.elapsed() >= MEDIA_TICK / 2) {
                                 cover_looks -= 1;
+                                looked_at = Instant::now();
                                 let file = cover_bytes(&props).unwrap_or_default();
                                 if file != cover_file {
                                     let still = imaging::still_from_png(&file, COVER_PIXELS, COVER_PIXELS).ok();
@@ -2614,20 +2753,6 @@ fn media_session_loop(shared: Arc<(Mutex<MediaShared>, Condvar)>, gen: Arc<Atomi
                                     cover_file = file;
                                 }
                             }
-                            if logo_only
-                                && !asked
-                                && cover_looks + 1 < COVER_LOOKS
-                                && video_picture::is_on_youtube(&next_info.title)
-                            {
-                                asked = true;
-                                video = Some(video_picture::look_up(&next_info.title, &next_info.artist, COVER_PIXELS));
-                            }
-                            if let Some(still) = video.as_ref().and_then(|answer| answer.try_recv().ok()) {
-                                video = None;
-                                if logo_only {
-                                    next_cover = Some(Some(still));
-                                }
-                            }
                         }
                     }
                 }
@@ -2636,17 +2761,45 @@ fn media_session_loop(shared: Arc<(Mutex<MediaShared>, Condvar)>, gen: Arc<Atomi
                     let end = tl.EndTime().map(|d| d.Duration).unwrap_or(0);
                     let pos = tl.Position().map(|d| d.Duration).unwrap_or(0);
                     let told = tl.LastUpdatedTime().map(|d| d.UniversalTime).unwrap_or(0);
-                    next_info.progress =
-                        played_part(pos - start, end - start, told, windows_now(), next_info.playing);
+                    part = (pos - start, end - start, told);
+                    next_info.progress = played_part(part.0, part.1, part.2, windows_now(), next_info.playing);
+                }
+            } else {
+                on.leave();
+            }
+        }
+
+        if want_cover && next_info.active {
+            if logo_only
+                && !asked
+                && cover_looks + 1 < COVER_LOOKS
+                && video_picture::is_on_youtube(&next_info.title)
+            {
+                asked = true;
+                video = Some(video_picture::look_up(&next_info.title, &next_info.artist, COVER_PIXELS));
+            }
+            if let Some(still) = video.as_ref().and_then(|answer| answer.try_recv().ok()) {
+                video = None;
+                if logo_only {
+                    next_cover = Some(Some(still));
                 }
             }
         }
+        let soon = (want_cover && next_info.active && (cover_looks > 0 || video.is_some()))
+            || (next_info.playing && part.1 > 0)
+            || !listening.as_ref().is_some_and(Listening::hears_all);
+        let wait = match (soon, want_cover && next_info.active && logo_only && !asked) {
+            (true, _) => MEDIA_TICK,
+            (_, true) => VIDEO_LOOK,
+            _ => MEDIA_ASK_ANYWAY,
+        };
 
         {
             let mut s = shared.0.lock().unwrap();
             if !want_cover || !next_info.active {
                 cover_song = Default::default();
                 cover_file.clear();
+                cover_looks = 0;
                 if s.cover.is_some() {
                     next_cover = Some(None);
                 }
@@ -2659,10 +2812,10 @@ fn media_session_loop(shared: Arc<(Mutex<MediaShared>, Condvar)>, gen: Arc<Atomi
                 s.info = next_info;
                 gen.fetch_add(1, Ordering::Release);
             }
-            if !s.pending.is_empty() {
+            if !s.pending.is_empty() || s.news.any {
                 continue;
             }
-            let (guard, _) = shared.1.wait_timeout(s, Duration::from_millis(900)).unwrap();
+            let (guard, _) = shared.1.wait_timeout(s, wait).unwrap();
             if guard.stop {
                 return;
             }

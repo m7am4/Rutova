@@ -5,6 +5,7 @@ use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
+use windows::Win32::System::Memory::{GetProcessHeap, HeapCompact, HEAP_FLAGS};
 use windows::Win32::System::ProcessStatus::{
     EmptyWorkingSet, GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
     PROCESS_MEMORY_COUNTERS_EX2,
@@ -239,6 +240,16 @@ pub fn trim_working_set() {
     unsafe {
         let _ = EmptyWorkingSet(GetCurrentProcess());
     }
+}
+
+/// Returns freed memory to Windows, after large things were let go.
+pub fn give_back_memory() {
+    unsafe {
+        if let Ok(heap) = GetProcessHeap() {
+            HeapCompact(heap, HEAP_FLAGS(0));
+        }
+    }
+    trim_working_set();
 }
 
 #[allow(dead_code)]

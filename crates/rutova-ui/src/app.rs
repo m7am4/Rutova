@@ -61,7 +61,7 @@ use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, 
 use windows::Win32::Graphics::Dwm::{DwmFlush, DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateCompatibleDC, CreateDIBSection, DeleteDC,
-    DeleteObject, EndPaint, FillRect,     GetMonitorInfoW, InvalidateRect, MonitorFromWindow, ScreenToClient, SelectObject, BITMAPINFO,
+    DeleteObject, EndPaint, FillRect,     GetMonitorInfoW, InvalidateRect, MonitorFromWindow, ScreenToClient, SelectObject, ValidateRect, BITMAPINFO,
     BI_RGB, DIB_RGB_COLORS, HBITMAP, HBRUSH, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     PAINTSTRUCT, UpdateWindow,
 };
@@ -114,10 +114,16 @@ const SHOW_UPDATE: u32 = WM_APP + 48;
 const RECORDED_KEY: u32 = WM_APP + 49;
 const SEEN_MESSAGE: u32 = WM_APP + 50;
 const OPENED: u32 = WM_APP + 52;
-const LOOK_AGAIN: Duration = Duration::from_secs(20);
+const LOOK_AGAIN: Duration = Duration::from_secs(5);
 const WHEEL_STEP: f32 = 84.0;
 const TIMER_DESKTOP_DEBOUNCE: usize = 5;
 const TIMER_LOOK: usize = 7;
+const TIMER_REST: usize = 8;
+const TIMER_PEEK: usize = 9;
+const TIMER_WAKE: usize = 10;
+const REST_AFTER_MS: u32 = 30_000;
+const PEEK_MS: u32 = 1_000;
+const WAKE_WITHIN_MS: u32 = 600;
 
 const BROWSE: i32 = 100;
 const APPLY: i32 = 101;
@@ -702,6 +708,11 @@ struct App {
     seen_pending: Arc<Mutex<Option<desktop_preview::Seen>>>,
     looked_at: Option<Instant>,
     looking: bool,
+    /// The window lies behind others and has let go of its pictures.
+    resting: bool,
+    /// Pictures are being read again; the window keeps its last look until they are there.
+    waking: bool,
+    lighter: bool,
     update_step: Arc<Mutex<render::UpdateStep>>,
     update_stop: Arc<AtomicBool>,
     picker: Option<app_picker::Picker>,
@@ -1094,6 +1105,9 @@ impl App {
             seen_pending: Arc::default(),
             looked_at: None,
             looking: false,
+            resting: false,
+            waking: false,
+            lighter: false,
             update_step: Arc::new(Mutex::new(render::UpdateStep::Ready)),
             update_stop: Arc::default(),
             picker: None,
@@ -3139,16 +3153,97 @@ impl App {
 
     fn on_minimized(&mut self) {
         self.minimized = true;
+        (self.resting, self.waking) = (false, false);
+        self.let_go(false);
+    }
+
+    fn let_go(&mut self, keep_desk: bool) {
         self.library_bitmaps.clear();
         self.preview_bitmap = None;
         self.thumbnail = None;
         self.preview_path.clear();
         self.clear_widget_previews();
-        self.seen = Arc::default();
-        self.looked_at = None;
+        if !keep_desk {
+            self.seen = Arc::default();
+            self.looked_at = None;
+        }
         self.still_dirty = true;
         self.canvas.release_render_target();
-        rutova_win::process::trim_working_set();
+        rutova_win::process::give_back_memory();
+    }
+
+    // Rest while other windows are used
+
+    fn is_covered(&self) -> bool {
+        let mut at = RECT::default();
+        if unsafe { GetWindowRect(self.window, &mut at) }.is_err() {
+            return false;
+        }
+        look_points(at).all(|point| unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) } != self.window)
+    }
+
+    fn timer(&self, id: usize, wait: Option<u32>) {
+        unsafe {
+            match wait {
+                Some(ms) => {
+                    let _ = SetTimer(Some(self.window), id, ms, None);
+                }
+                None => {
+                    let _ = KillTimer(Some(self.window), id);
+                }
+            }
+        }
+    }
+
+    fn rest(&mut self) {
+        if self.minimized || self.resting || unsafe { GetForegroundWindow() } == self.window {
+            self.timer(TIMER_REST, None);
+        } else if self.busy || self.looking || self.waking {
+            // Looks again at the next tick.
+        } else if self.is_covered() {
+            self.timer(TIMER_REST, None);
+            self.let_go(matches!(self.page, PAGE_DESKTOP | layout::PAGE_WIDGETS));
+            self.resting = true;
+        } else if !self.lighter {
+            self.lighter = true;
+            self.canvas.release_render_target();
+            rutova_win::process::give_back_memory();
+        }
+    }
+
+    fn wake(&mut self) {
+        self.timer(TIMER_REST, None);
+        self.lighter = false;
+        if !std::mem::take(&mut self.resting) {
+            return;
+        }
+        self.timer(TIMER_PEEK, None);
+        self.ensure_wgt_previews();
+        self.waking = true;
+        self.timer(TIMER_WAKE, Some(WAKE_WITHIN_MS));
+        if !self.busy {
+            self.job("preview-still", false);
+        }
+    }
+
+    fn awake(&mut self) {
+        if std::mem::take(&mut self.waking) {
+            self.timer(TIMER_WAKE, None);
+            self.repaint();
+        }
+    }
+
+    /// Whether the window should keep what it shows instead of drawing now.
+    fn holds_its_look(&mut self) -> bool {
+        if self.resting {
+            if self.is_covered() {
+                self.timer(TIMER_PEEK, Some(PEEK_MS));
+                return true;
+            }
+            self.wake();
+            self.timer(TIMER_REST, Some(REST_AFTER_MS));
+        }
+        self.waking
     }
 
     fn refresh_wgt_catalog(&mut self) {
@@ -5737,6 +5832,16 @@ impl Drop for App {
     }
 }
 
+/// Points spread over a window, a little inside its edges.
+fn look_points(at: RECT) -> impl Iterator<Item = POINT> {
+    const SIDE: i32 = 6;
+    let along = |from: i32, to: i32, step: i32| from + 12 + (to - from - 24).max(0) * step / (SIDE - 1);
+    (0..SIDE * SIDE).map(move |index| POINT {
+        x: along(at.left, at.right, index % SIDE),
+        y: along(at.top, at.bottom, index / SIDE),
+    })
+}
+
 unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let pointer = OBSERVED.load(Ordering::Acquire);
     if pointer.is_null() {
@@ -6218,7 +6323,11 @@ impl App {
                 LRESULT(0)
             }
             WM_PAINT => {
-                self.paint(None);
+                if self.holds_its_look() {
+                    let _ = unsafe { ValidateRect(Some(hwnd), None) };
+                } else {
+                    self.paint(None);
+                }
                 LRESULT(0)
             }
             WM_ERASEBKGND => LRESULT(1),
@@ -6384,7 +6493,11 @@ impl App {
                     if self.recording_radial_trigger {
                         self.stop_radial_recording(true);
                     }
+                    if self.initialized && !self.minimized {
+                        self.timer(TIMER_REST, Some(REST_AFTER_MS));
+                    }
                 } else if self.initialized {
+                    self.wake();
                     if self.page == layout::PAGE_SEARCH {
                         self.reload_search();
                     }
@@ -6405,6 +6518,21 @@ impl App {
                         self.look_at_desk();
                     }
                 }
+                LRESULT(0)
+            }
+            WM_TIMER if w.0 == TIMER_REST => {
+                self.rest();
+                LRESULT(0)
+            }
+            WM_TIMER if w.0 == TIMER_PEEK => {
+                self.timer(TIMER_PEEK, None);
+                if self.resting {
+                    self.repaint();
+                }
+                LRESULT(0)
+            }
+            WM_TIMER if w.0 == TIMER_WAKE => {
+                self.awake();
                 LRESULT(0)
             }
             WM_TIMER => {
@@ -9754,6 +9882,9 @@ impl App {
                     || self.library_bitmaps.values().any(|still| still.id == id)
             });
         }
+        if !self.still_dirty {
+            self.awake();
+        }
         if !result.error.is_empty() {
             if result.repair_preview.is_object() {
                 let poster = text(&result.repair_preview, "poster", "");
@@ -11766,6 +11897,16 @@ mod startup_toggle_tests {
     use super::{apply_startup_toggle, startup_status_after_job};
     use rutova_core::Error;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn looking_for_what_covers_the_window_reaches_all_of_it() {
+        let at = super::RECT { left: -1920, top: 40, right: -500, bottom: 904 };
+        let points: Vec<_> = super::look_points(at).collect();
+        assert_eq!(points.len(), 36);
+        assert!(points.iter().all(|p| p.x > at.left && p.x < at.right && p.y > at.top && p.y < at.bottom));
+        assert!(points.iter().any(|p| p.x < at.left + 20 && p.y < at.top + 20));
+        assert!(points.iter().any(|p| p.x > at.right - 20 && p.y > at.bottom - 20));
+    }
 
     #[test]
     fn startup_status_updates_after_toggle_and_query_without_map() {

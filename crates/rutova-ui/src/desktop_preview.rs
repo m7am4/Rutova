@@ -16,15 +16,13 @@ const PURE_BLACK: u32 = 0x000000;
 const SURFACE_LO: u32 = 0x1C1C1C;
 const SURFACE_TOP: u32 = 0x2A2A2A;
 const LINE_LIT: u32 = 0x606060;
-const FAINT: u32 = 0x6A6A6A;
 const TEXT2: u32 = 0xC8C8C8;
 const TEXT: u32 = 0xF5F5F5;
 const WHITE: u32 = 0xFFFFFF;
 
 const BAR_SHARE: f32 = 0.085;
-const ICONS: [u32; 7] = [
-    0xF0F0F0, 0xB8B8B8, 0xD6D6D6, 0x9A9A9A, 0xE4E4E4, 0xAAAAAA, 0xC8C8C8,
-];
+const UNKNOWN_BUTTONS: usize = 7;
+const UNKNOWN_GROUPS: usize = 8;
 
 /// What was last read from this PC:
 #[derive(Default)]
@@ -251,7 +249,7 @@ fn tray_on_left(desk: &RealDesk) -> bool {
 /// Left edge, size and gap of the icons on the taskbar, and how many there are.
 fn bar_icons(bar: Rect, desk: &RealDesk) -> (f32, f32, f32, usize) {
     let unit = bar.h / 48.0;
-    let count = if desk.buttons.is_empty() { ICONS.len() } else { desk.buttons.len() };
+    let count = if desk.buttons.is_empty() { UNKNOWN_BUTTONS } else { desk.buttons.len() };
     let all = |size: f32, gap: f32| count as f32 * (size + gap) - gap;
     let (mut size, mut gap) = (bar.h * 0.46, bar.h * 0.46 * 0.72);
     let room = bar.w - 2.0 * (TRAY + 30.0) * unit;
@@ -293,12 +291,17 @@ fn bar_shapes(tb: &TaskbarSettings, bar: Rect, desk: &RealDesk) -> (Vec<Rect>, f
     (shapes, (frame.radius as f32 * unit).min(h / 2.0))
 }
 
-/// The icon of an app, or a plain shape in its place.
-fn picture(c: &mut Canvas, place: Rect, icon: Option<&Arc<Still>>, index: usize) {
+/// The icon of an app, or a skeleton while it is not known.
+fn picture(c: &mut Canvas, place: Rect, icon: Option<&Arc<Still>>) {
     match icon {
         Some(icon) => c.image_fit(icon, place, "fit"),
-        None => c.fill(place, ICONS[index % ICONS.len()], place.w * 0.24),
+        None => c.fill_rgba(place, WHITE, 0.17, place.w * 0.26),
     }
+}
+
+/// Skeleton of a line of text.
+fn no_text(c: &mut Canvas, place: Rect, strength: f32) {
+    c.fill_rgba(place, WHITE, strength, place.h / 2.0);
 }
 
 fn taskbar(c: &mut Canvas, screen: Rect, bar_h: f32, v: &View) {
@@ -354,7 +357,7 @@ fn taskbar(c: &mut Canvas, screen: Rect, bar_h: f32, v: &View) {
                 );
             }
         } else {
-            picture(c, Rect::new(x, y, size, size), button.and_then(|button| button.icon.as_ref()), index);
+            picture(c, Rect::new(x, y, size, size), button.and_then(|button| button.icon.as_ref()));
         }
     }
     let unit = bar_h / 48.0;
@@ -446,16 +449,6 @@ const START_W: f32 = 828.0;
 const START_H: f32 = 854.0;
 const SIDE: f32 = 62.0;
 const TILE_STEP: f32 = 183.0;
-const EXAMPLE_GROUPS: [&str; 8] = [
-    "Productivity",
-    "Other",
-    "Utilities & Tools",
-    "Music",
-    "Entertainment",
-    "Developer Tools",
-    "Games",
-    "Accessibility",
-];
 
 /// Heights of the parts of the Start menu:
 fn start_menu_parts(sm: &StartMenuSettings, pins: usize) -> [f32; 5] {
@@ -502,13 +495,13 @@ fn line(c: &mut Canvas, text: &str, place: Rect, size: f32, colour: u32) {
 }
 
 /// Four apps of a group; the last place holds the next four in small.
-fn group_tile(c: &mut Canvas, tile: Rect, unit: f32, apps: Option<&[Named]>, seed: usize) {
+fn group_tile(c: &mut Canvas, tile: Rect, unit: f32, apps: Option<&[Named]>) {
     c.fill_rgba(tile, WHITE, 0.055, 9.0 * unit);
     let count = apps.map_or(7, <[Named]>::len);
     let mut icon = |x: f32, y: f32, size: f32, index: usize| {
         if index < count {
             let place = Rect::new(tile.x + (x - size / 2.0) * unit, tile.y + (y - size / 2.0) * unit, size * unit, size * unit);
-            picture(c, place, apps.and_then(|apps| apps[index].icon.as_ref()), index + seed);
+            picture(c, place, apps.and_then(|apps| apps[index].icon.as_ref()));
         }
     };
     icon(43.0, 43.0, 34.0, 0);
@@ -567,11 +560,13 @@ fn start_menu(c: &mut Canvas, screen: Rect, bar_h: f32, sm: &StartMenuSettings, 
         for index in 0..(columns * lines).min(pins(desk)) {
             let (x, y) = (30.0 + (index % columns) as f32 * step, y + 44.0 + (index / columns) as f32 * 84.0);
             let pin = desk.pins.as_ref().and_then(|pins| pins.get(index));
-            picture(c, at(x + (step - 32.0) / 2.0, y, 32.0, 32.0), pin.and_then(|pin| pin.icon.as_ref()), index * 3 + 1);
+            picture(c, at(x + (step - 32.0) / 2.0, y, 32.0, 32.0), pin.and_then(|pin| pin.icon.as_ref()));
             if let Some(pin) = pin {
                 let shown = Rect { w: (step - 8.0) * unit, ..at(x + 4.0, y + 38.0, step, 18.0) };
                 let width = c.text_width(&pin.name, small, false).min(shown.w);
                 line(c, &pin.name, Rect::new(shown.x + (shown.w - width) / 2.0, shown.y, width + 1.0, shown.h), small, TEXT);
+            } else {
+                no_text(c, at(x + (step - 44.0) / 2.0, y + 44.0, 44.0, 6.0), 0.13);
             }
         }
         y += pinned_h;
@@ -588,13 +583,13 @@ fn start_menu(c: &mut Canvas, screen: Rect, bar_h: f32, sm: &StartMenuSettings, 
             let icon = at(x + 1.0, y + 2.0, 32.0, 32.0);
             let room = step - 62.0;
             if let Some(named) = desk.recent.get(index) {
-                picture(c, icon, named.icon.as_ref(), 0);
+                picture(c, icon, named.icon.as_ref());
                 line(c, &named.name, at(x + 45.0, y + 1.0, room, 17.0), text, TEXT);
                 line(c, &named.note, at(x + 45.0, y + 18.0, room, 17.0), small, TEXT2);
             } else if desk.recent.is_empty() {
-                c.fill(icon, TEXT2, 4.0 * unit);
-                c.fill(at(x + 45.0, y + 6.0, room * 0.6, 7.0), TEXT, 2.0 * unit);
-                c.fill(at(x + 45.0, y + 22.0, room * 0.4, 6.0), FAINT, 2.0 * unit);
+                picture(c, icon, None);
+                no_text(c, at(x + 45.0, y + 6.0, room * 0.6, 7.0), 0.17);
+                no_text(c, at(x + 45.0, y + 22.0, room * 0.4, 6.0), 0.10);
             }
         }
         y += recent_h;
@@ -607,13 +602,16 @@ fn start_menu(c: &mut Canvas, screen: Rect, bar_h: f32, sm: &StartMenuSettings, 
         c.clip(at(0.0, y, wide, all_h));
         let columns = ((wide - 99.0) / TILE_STEP).round().max(1.0) as usize;
         let step = (wide - 99.0) / columns as f32;
-        let count = if desk.groups.is_empty() { EXAMPLE_GROUPS.len() } else { desk.groups.len() };
+        let count = if desk.groups.is_empty() { UNKNOWN_GROUPS } else { desk.groups.len() };
         for index in 0..count {
             let (x, y) = (64.0 + (index % columns) as f32 * step, y + 44.0 + (index / columns) as f32 * 204.0);
             let group = desk.groups.get(index);
-            group_tile(c, at(x, y, 154.0, 154.0), unit, group.map(|group| &group.apps[..]), index);
-            let name = group.map_or(EXAMPLE_GROUPS[index % 8], |group| group.name);
-            c.label(name, at(x - 14.0, y + 163.0, 182.0, 24.0), text, TEXT, false, true);
+            group_tile(c, at(x, y, 154.0, 154.0), unit, group.map(|group| &group.apps[..]));
+            if let Some(group) = group {
+                c.label(group.name, at(x - 14.0, y + 163.0, 182.0, 24.0), text, TEXT, false, true);
+            } else {
+                no_text(c, at(x + 42.0, y + 171.0, 70.0, 7.0), 0.15);
+            }
         }
         c.unclip();
     }
@@ -624,7 +622,7 @@ fn start_menu(c: &mut Canvas, screen: Rect, bar_h: f32, sm: &StartMenuSettings, 
         c.dot(panel.x + 79.0 * unit, panel.y + middle * unit, 16.0 * unit, 0xE6E6E6);
         c.symbol('\u{E77B}', at(63.0, middle - 16.0, 32.0, 32.0), 16.0 * unit, 0x707070);
         if desk.user.is_empty() {
-            c.fill(at(107.0, middle - 4.0, 110.0, 8.0), TEXT2, 2.0 * unit);
+            no_text(c, at(107.0, middle - 4.0, 110.0, 8.0), 0.17);
         } else {
             line(c, &desk.user, at(107.0, middle - 12.0, 260.0, 24.0), text, TEXT);
         }
