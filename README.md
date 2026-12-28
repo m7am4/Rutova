@@ -116,7 +116,7 @@ Pause, mute and previous/next only work after you turn on **Keyboard shortcuts**
 <summary><b>Does it go online?</b></summary>
 <br />
 
-Only to check for updates, for the weather, price and ping widgets, and for weather, money, shares, translations and your calendars in the search bar, when you use them. One switch turns the search bar's answers off. There are no accounts. [What is sent where](PRIVACY.md)
+Only to check for updates and download one when you ask, for the weather, price and ping widgets, and for weather, money, shares, translations and your calendars in the search bar, when you use them. One switch turns the search bar's answers off. There are no accounts. [What is sent where](PRIVACY.md)
 </details>
 
 <details>

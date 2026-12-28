@@ -4,6 +4,8 @@ No accounts, telemetry or automatic uploads. Playback, settings, library metadat
 
 Policies inspect window identities, geometry, visibility and foreground state; they do not capture screen recordings or typed text, except for the search bar's features below. Cached stills contain selected video content. Diagnostics may include paths, monitor identifiers and process/window/hardware metadata; review/redact them before sharing.
 
+**Updates.** Rutova asks github.com about once an hour, and when you open the app, whether there is a newer version. It sends nothing about you or your settings. The new installer is downloaded only when you press **Update now**, and it starts only if it is exactly the file that the release lists.
+
 **Clipboard history (search bar).** What you copy is kept on this PC for the time you pick on the Search page (three months at first), or not at all when you pick **Off**. The files `clipboard.dat` and `clips` in `%LOCALAPPDATA%\Rutova` are locked with your Windows account. Copies that an app marks as private, and copies from known password managers, are never kept. **Keep Nothing from** in the action menu leaves out any other app, and **Delete All** removes everything. Nothing is uploaded.
 
 **File search (search bar).** To find files, the search bar keeps a list of the names, places and change times of your files in `%LOCALAPPDATA%\Rutova\files.dat`. It covers your own folder at first; the Search page changes that to the whole PC or turns it off, which deletes the list. It never lists what is in a file; it only reads `.gitignore` files, to leave out folders that programs make again. The preview reads only the file you picked, and keeps nothing of it. Nothing is sent anywhere.
