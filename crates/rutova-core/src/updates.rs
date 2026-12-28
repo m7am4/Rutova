@@ -1,7 +1,18 @@
 use crate::build::safe_link;
 use crate::json::Json;
 
-pub const CHECK_INTERVAL_SECS: u64 = 6 * 60 * 60;
+/// In the background, and while the app is in front.
+pub const CHECK_INTERVAL_SECS: u64 = 60 * 60;
+pub const APP_CHECK_SECS: u64 = 5 * 60;
+pub const SETUP_NAME: &str = "Rutova-Setup.exe";
+
+/// The installer that belongs to a release.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetupFile {
+    pub url: String,
+    pub sha256: String,
+    pub size: u64,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateInfo {
@@ -9,6 +20,7 @@ pub struct UpdateInfo {
     pub url: String,
     pub notes: String,
     pub details: Vec<String>,
+    pub setup: Option<SetupFile>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -253,6 +265,47 @@ pub fn sanitize_release_url(raw: &str, version: &str) -> String {
     trimmed.to_string()
 }
 
+fn setup_file(url: &str, digest: &str, size: f64) -> Option<SetupFile> {
+    let sha256 = digest.trim().to_ascii_lowercase();
+    let sha256 = sha256.strip_prefix("sha256:").unwrap_or(&sha256);
+    let whole = sha256.len() == 64 && sha256.bytes().all(|b| b.is_ascii_hexdigit());
+    (whole && size >= 1.0 && size <= MAX_SETUP_BYTES as f64).then(|| SetupFile {
+        url: url.trim().to_string(),
+        sha256: sha256.to_string(),
+        size: size as u64,
+    })
+}
+
+pub const MAX_SETUP_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Finds the installer among the files of a release.
+fn find_setup(doc: &Json) -> Option<SetupFile> {
+    let asset = doc
+        .get("assets")?
+        .as_array()?
+        .iter()
+        .find(|asset| asset.str_field("name") == Some(SETUP_NAME))?;
+    setup_file(
+        asset.str_field("browser_download_url")?,
+        asset.str_field("digest")?,
+        asset.num_field("size")?,
+    )
+}
+
+/// Only files of this project's own releases may be installed.
+pub fn is_own_release_file(url: &str, update_url: &str) -> bool {
+    let Some(rest) = update_url.strip_prefix("https://api.github.com/repos/") else {
+        return false;
+    };
+    let mut parts = rest.split('/');
+    let (Some(owner), Some(repo)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    safe_link(url)
+        && !url.contains("..")
+        && url.starts_with(&format!("https://github.com/{owner}/{repo}/releases/download/"))
+}
+
 /// Supports both raw GitHub Releases API JSON (`tag_name`, `html_url`, `body`) and the compact Cloudflare Worker JSON (`version`, `url`, `notes`).
 pub fn parse_release_manifest(body: &str) -> Option<UpdateInfo> {
     let doc = Json::parse(body).ok()?;
@@ -284,14 +337,13 @@ pub fn parse_release_manifest(body: &str) -> Option<UpdateInfo> {
         url,
         notes,
         details,
+        setup: find_setup(&doc),
     })
 }
 
-pub fn should_check(state: &UpdateState, now_unix: u64, forced: bool) -> bool {
-    if forced {
-        return true;
-    }
-    now_unix.saturating_sub(state.last_checked_unix) >= CHECK_INTERVAL_SECS
+/// `every`: seconds between two checks. A clock that was set back never blocks them.
+pub fn should_check(state: &UpdateState, now_unix: u64, every: u64) -> bool {
+    now_unix < state.last_checked_unix || now_unix - state.last_checked_unix >= every
 }
 
 impl UpdateState {
@@ -310,6 +362,13 @@ impl UpdateState {
                     arr.push(Json::from(item.as_str()));
                 }
                 av.set("details", arr);
+            }
+            if let Some(setup) = &info.setup {
+                let mut file = Json::object();
+                file.set("url", setup.url.as_str())
+                    .set("sha256", setup.sha256.as_str())
+                    .set("size", setup.size as f64);
+                av.set("setup", file);
             }
             root.set("available", av);
         } else {
@@ -347,11 +406,15 @@ impl UpdateState {
                         .collect()
                 })
                 .unwrap_or_default();
+            let setup = node.get("setup").and_then(|file| {
+                setup_file(file.str_field("url")?, file.str_field("sha256")?, file.num_field("size")?)
+            });
             Some(UpdateInfo {
                 version,
                 url,
                 notes,
                 details,
+                setup,
             })
         });
         Self {
@@ -365,6 +428,41 @@ impl UpdateState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_installer_of_a_release_is_found_and_kept() {
+        let sha = "ab".repeat(32);
+        let body = |name: &str, digest: &str| {
+            format!(
+                r#"{{"tag_name":"v3.0.6","html_url":"https://github.com/m7am4/Rutova/releases/tag/v3.0.6","body":"x","assets":[{{"name":"{name}","size":4156416,"digest":"{digest}","browser_download_url":"https://github.com/m7am4/Rutova/releases/download/v3.0.6/Rutova-Setup.exe"}}]}}"#
+            )
+        };
+        let info = parse_release_manifest(&body(SETUP_NAME, &format!("sha256:{sha}"))).unwrap();
+        let setup = info.setup.clone().unwrap();
+        assert_eq!((setup.sha256.as_str(), setup.size), (sha.as_str(), 4_156_416));
+        for (name, digest) in [("Other.exe", sha.as_str()), (SETUP_NAME, "sha256:12"), (SETUP_NAME, "")] {
+            assert_eq!(parse_release_manifest(&body(name, digest)).unwrap().setup, None);
+        }
+        let state = UpdateState { available: Some(info), ..Default::default() };
+        let again = UpdateState::from_json(&Json::parse(&state.to_json().dump()).unwrap());
+        assert_eq!(again, state);
+    }
+
+    #[test]
+    fn only_our_own_release_files_are_accepted() {
+        let api = "https://api.github.com/repos/m7am4/Rutova/releases/latest";
+        let ok = "https://github.com/m7am4/Rutova/releases/download/v3.0.6/Rutova-Setup.exe";
+        assert!(is_own_release_file(ok, api));
+        for bad in [
+            "https://github.com/someone/Rutova/releases/download/v3.0.6/Rutova-Setup.exe",
+            "https://github.com/m7am4/Rutova/releases/download/../../../x/y.exe",
+            "http://github.com/m7am4/Rutova/releases/download/v3.0.6/Rutova-Setup.exe",
+            "https://github.com.example.com/m7am4/Rutova/releases/download/v3.0.6/a.exe",
+        ] {
+            assert!(!is_own_release_file(bad, api), "{bad}");
+        }
+        assert!(!is_own_release_file(ok, "https://example.com/latest.json"));
+    }
 
     #[test]
     fn semver_parsing_and_ordering() {
@@ -437,14 +535,15 @@ mod tests {
                     "Smooth crossfade transitions".into(),
                     "Adaptive efficiency engine".into(),
                 ],
+                setup: None,
             }),
         };
         let dumped = state.to_json().dump();
         let parsed = UpdateState::from_json(&Json::parse(&dumped).unwrap());
         assert_eq!(parsed, state);
-        assert!(!should_check(&parsed, 1_796_750_100, false));
-        assert!(should_check(&parsed, 1_796_750_100 + CHECK_INTERVAL_SECS, false));
-        assert!(should_check(&parsed, 1_796_750_100, true));
+        assert!(!should_check(&parsed, 1_796_750_100, CHECK_INTERVAL_SECS));
+        assert!(should_check(&parsed, 1_796_750_100 + CHECK_INTERVAL_SECS, CHECK_INTERVAL_SECS));
+        assert!(should_check(&parsed, 1_796_750_100, 0));
     }
 
     #[test]

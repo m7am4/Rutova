@@ -124,6 +124,9 @@ pub fn setting_name(id: i32) -> &'static str {
         528 => "Text",
         529 => "Move to",
         UPDATE_CHECK => concat!("Rutova ", env!("CARGO_PKG_VERSION")),
+        APP_FOLDER => "App folder",
+        SETTINGS_FOLDER => "Settings folder",
+        COPIES_FOLDER => "Lighter copies folder",
         SEARCH_SHORTCUT => "Shortcut",
         SEARCH_ENGINE => "Web search",
         SEARCH_THEME => "Colours",
@@ -292,6 +295,9 @@ pub fn button(c: &mut Canvas, r: Rect, v: &Component) {
         let mut end = 14.0;
         if v.id == UPDATE_CHECK {
             c.symbol('\u{E895}', Rect::new(r.right() - 44.0, r.y, 24.0, r.h), 19.0, ink.0);
+            end = 50.0;
+        } else if (APP_FOLDER..=COPIES_FOLDER).contains(&v.id) {
+            c.symbol(sign::FOLDER, Rect::new(r.right() - 44.0, r.y, 24.0, r.h), 19.0, ink.0);
             end = 50.0;
         }
         return value(c, r, name, &v.label, end, ink);

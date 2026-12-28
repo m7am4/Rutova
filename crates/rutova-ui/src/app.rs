@@ -5,6 +5,7 @@ use crate::layout::{
     DESKTOP_TAB_TASKBAR, DESKTOP_TAB_WHEEL, DESKTOP_UNDO_BUTTON, DESKTOP_WHEEL_TAB_BUTTON,
     INSPECTOR_CLOSED, SETTINGS_TAB_BASE, WIDGETS_TAB_BASE, INSPECTOR_TAB_BASE, INSPECTOR_TAB_DISPLAY, LIBRARY_TILE_W, PAGE_DESKTOP,
     PLAYLIST_ROW_HEIGHT, UPDATE_BUTTON, UPDATE_CHECK,
+    APP_FOLDER, COPIES_FOLDER, SETTINGS_FOLDER,
     WALLPAPER_SOURCE_BASE, WGT_CATALOG_ROW_HEIGHT, ZOOM_IN_BUTTON,
     ZOOM_OUT_BUTTON,
 };
@@ -103,9 +104,9 @@ const UI_REFRESH_MESSAGE: u32 = WM_APP + 43;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const LAYOUT_MESSAGE: u32 = WM_APP + 44;
 const UPDATE_MESSAGE: u32 = WM_APP + 45;
-const DOWNLOAD_PAGE: &str =
-    "https://github.com/m7am4/Rutova/actions/workflows/ci.yml?query=branch%3Amain+is%3Asuccess";
 const OPEN_PAGE: u32 = WM_APP + 46;
+const UPDATE_STEP: u32 = WM_APP + 47;
+const SHOW_UPDATE: u32 = WM_APP + 48;
 const WHEEL_STEP: f32 = 84.0;
 const TIMER_DESKTOP_DEBOUNCE: usize = 5;
 
@@ -672,6 +673,8 @@ struct App {
     accessibility_state: Arc<accessibility::AccessibilityState>,
     available_update: Option<UpdateInfo>,
     update_pending: Arc<Mutex<Option<Result<Option<UpdateInfo>>>>>,
+    update_step: Arc<Mutex<render::UpdateStep>>,
+    update_stop: Arc<AtomicBool>,
     update_modal_open: bool,
     update_modal_hover: i32,
     update_modal_pressed: i32,
@@ -1044,6 +1047,8 @@ impl App {
             accessibility_state: accessibility_state.clone(),
             available_update: updates::load_state().available,
             update_pending: Arc::new(Mutex::new(None)),
+            update_step: Arc::new(Mutex::new(render::UpdateStep::Ready)),
+            update_stop: Arc::default(),
             update_modal_open: false,
             update_modal_hover: 0,
             update_modal_pressed: 0,
@@ -1141,7 +1146,9 @@ impl App {
         self.enabled();
         self.initialized = true;
         self.sync_update_badge();
+        self.show_own_folders();
         self.spawn_update_check(false);
+        std::thread::spawn(updates::clear_downloads);
         unsafe {
             let _ = ShowWindow(self.window, SW_SHOW);
         }
@@ -1398,6 +1405,9 @@ fn control_specs() -> Vec<(Kind, &'static str, i32)> {
         (Kind::Button, "×", CLEAR_NIGHT_WALLPAPER),
         (Kind::Button, "New update", UPDATE_BUTTON),
         (Kind::Button, "Check for updates", UPDATE_CHECK),
+        (Kind::Button, "", APP_FOLDER),
+        (Kind::Button, "", SETTINGS_FOLDER),
+        (Kind::Button, "", COPIES_FOLDER),
         (Kind::Button, "[x] Style my taskbar", CHK_TB_ENABLED),
         (Kind::Button, "Reset", BTN_TB_RESTORE),
         (Kind::Button, "Clear", BTN_TB_STYLE_BASE),
@@ -2532,7 +2542,7 @@ impl App {
         let hwnd_raw = self.window.0 as isize;
         let slot = Arc::clone(&self.update_pending);
         std::thread::spawn(move || {
-            let info = if asked { updates::check_now() } else { Ok(updates::check_for_update(false)) };
+            let info = if asked { updates::check_now() } else { Ok(updates::check_from_app()) };
             if let Ok(mut guard) = slot.lock() {
                 *guard = Some(info);
             }
@@ -2545,6 +2555,108 @@ impl App {
                 );
             }
         });
+    }
+
+    fn update_step(&self) -> render::UpdateStep {
+        self.update_step.lock().map_or(render::UpdateStep::Ready, |step| step.clone())
+    }
+
+    fn update_busy(&self) -> bool {
+        matches!(self.update_step(), render::UpdateStep::Getting(_) | render::UpdateStep::Starting)
+    }
+
+    fn close_update(&mut self) {
+        if matches!(self.update_step(), render::UpdateStep::Getting(_)) {
+            self.update_stop.store(true, Ordering::Relaxed);
+        }
+        self.update_modal_open = false;
+        self.update_modal_hover = 0;
+        self.update_modal_pressed = 0;
+        self.repaint();
+    }
+
+    fn show_update(&mut self) {
+        if self.available_update.is_none() {
+            self.available_update = updates::load_state().available;
+            self.sync_update_badge();
+        }
+        if self.available_update.is_some() {
+            self.popup = 0;
+            if !self.update_busy() {
+                if let Ok(mut step) = self.update_step.lock() {
+                    *step = render::UpdateStep::Ready;
+                }
+            }
+            self.update_modal_open = true;
+            self.update_modal_hover = 0;
+            self.update_modal_pressed = 0;
+            self.repaint();
+        }
+    }
+
+    /// Downloads the new version and lets its installer take over.
+    fn start_update(&mut self) {
+        let Some(info) = self.available_update.clone() else { return };
+        if self.update_busy() {
+            return;
+        }
+        self.update_stop = Arc::default();
+        self.update_step = Arc::new(Mutex::new(render::UpdateStep::Getting(0)));
+        let (step, stop) = (Arc::clone(&self.update_step), Arc::clone(&self.update_stop));
+        let window = self.window.0 as isize;
+        std::thread::spawn(move || {
+            let tell = |now: render::UpdateStep| {
+                if let Ok(mut step) = step.lock() {
+                    *step = now;
+                }
+                unsafe {
+                    let _ = PostMessageW(Some(HWND(window as *mut _)), UPDATE_STEP, WPARAM(0), LPARAM(0));
+                }
+            };
+            let done = updates::download_setup(&info, &stop, &|percent| {
+                tell(render::UpdateStep::Getting(percent));
+            });
+            tell(match done {
+                Ok(_) => render::UpdateStep::Starting,
+                Err(_) if stop.load(Ordering::Relaxed) => render::UpdateStep::Ready,
+                Err(error) => render::UpdateStep::Failed(error.to_string()),
+            });
+        });
+        self.repaint();
+    }
+
+    /// Rutova's own folders, as shown on the About page.
+    fn own_folder(&self, id: i32) -> Option<PathBuf> {
+        match id {
+            APP_FOLDER => paths::executable().ok()?.parent().map(Path::to_path_buf),
+            SETTINGS_FOLDER => Some(self.directory.clone()),
+            COPIES_FOLDER => Some(self.directory.join("Prepared")),
+            _ => None,
+        }
+    }
+
+    fn show_own_folders(&mut self) {
+        for id in [APP_FOLDER, SETTINGS_FOLDER, COPIES_FOLDER] {
+            if let Some(folder) = self.own_folder(id) {
+                self.set(id, &folder.to_string_lossy());
+            }
+        }
+    }
+
+    fn open_own_folder(&mut self, id: i32) {
+        let Some(folder) = self.own_folder(id) else { return };
+        let _ = std::fs::create_dir_all(&folder);
+        let file = to_wide(&folder.to_string_lossy());
+        unsafe {
+            ShellExecuteW(
+                Some(self.window),
+                windows::core::w!("open"),
+                PCWSTR(file.as_ptr()),
+                None,
+                None,
+                SW_SHOWNORMAL,
+            );
+        }
     }
 
     /// The open tab of the current page.
@@ -5369,12 +5481,14 @@ impl App {
                 }
             }
             if self.update_modal_open {
+                let step = self.update_step();
                 if let Some(info) = &self.available_update {
                     render::update_modal(
                         &mut self.canvas,
                         self.scene.width,
                         self.scene.height,
                         info,
+                        &step,
                         self.update_modal_hover,
                         self.update_modal_pressed,
                     );
@@ -5727,6 +5841,9 @@ pub fn run(args: &[String]) -> Result<i32> {
                             };
                             let _ = ShowWindow(existing, cmd);
                             let _ = SetForegroundWindow(existing);
+                            if args.iter().any(|value| value == "--update") {
+                                let _ = PostMessageW(Some(existing), SHOW_UPDATE, WPARAM(0), LPARAM(0));
+                            }
                             if let Some(page) = asked_page(args) {
                                 let _ = PostMessageW(Some(existing), OPEN_PAGE, WPARAM(page as usize), LPARAM(0));
                             }
@@ -5793,6 +5910,9 @@ pub fn run(args: &[String]) -> Result<i32> {
         return Ok(0);
     }
     let hwnd = app.window;
+    if args.iter().any(|value| value == "--update") {
+        app.show_update();
+    }
     if let Some(page) = asked_page(args) {
         app.activate(TAB_WALLPAPER + page, BN_CLICKED);
     }
@@ -6105,6 +6225,9 @@ impl App {
                     if self.page == layout::PAGE_SEARCH {
                         self.reload_search();
                     }
+                    if self.available_update.is_none() {
+                        self.spawn_update_check(false);
+                    }
                     self.job("status", false);
                 }
                 LRESULT(0)
@@ -6136,6 +6259,19 @@ impl App {
                 }
                 LRESULT(0)
             }
+            SHOW_UPDATE => {
+                self.show_update();
+                LRESULT(0)
+            }
+            UPDATE_STEP => {
+                if self.update_step() == render::UpdateStep::Starting {
+                    unsafe {
+                        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                }
+                self.repaint();
+                LRESULT(0)
+            }
             OPEN_PAGE => {
                 if (0..layout::PAGE_COUNT as usize).contains(&w.0) {
                     self.activate(TAB_WALLPAPER + w.0 as i32, BN_CLICKED);
@@ -6151,6 +6287,7 @@ impl App {
                 let asked = w.0 != 0;
                 let mut answer = "You have the newest version";
                 match taken {
+                    Some(Ok(_)) if self.update_busy() => return LRESULT(0),
                     Some(Ok(info)) => {
                         if info.is_some() {
                             answer = "A new version is ready";
@@ -6160,8 +6297,7 @@ impl App {
                         self.sync_update_badge();
                     }
                     Some(Err(_)) => {
-                        answer = "Opened the download page";
-                        self.open_external(DOWNLOAD_PAGE);
+                        answer = "No connection. Try again";
                     }
                     None => return LRESULT(0),
                 }
@@ -7004,9 +7140,9 @@ impl App {
                 }
             } else if message == WM_LBUTTONDOWN {
                 if hit == -1 {
-                    self.update_modal_open = false;
-                    self.update_modal_hover = 0;
-                    self.update_modal_pressed = 0;
+                    if !self.update_busy() {
+                        self.close_update();
+                    }
                 } else {
                     self.update_modal_pressed = hit;
                 }
@@ -7015,12 +7151,10 @@ impl App {
                 let pressed = std::mem::take(&mut self.update_modal_pressed);
                 if pressed != 0 && pressed == hit {
                     if pressed == 1 {
-                        if let Some(info) = self.available_update.clone() {
-                            self.open_external(&info.url);
-                        }
+                        self.start_update();
+                    } else {
+                        self.close_update();
                     }
-                    self.update_modal_open = false;
-                    self.update_modal_hover = 0;
                 }
                 self.repaint();
             }
@@ -7268,18 +7402,9 @@ impl App {
         self.show_focus = true;
         if self.update_modal_open {
             if key == VK_ESCAPE.0 as u32 {
-                self.update_modal_open = false;
-                self.update_modal_hover = 0;
-                self.update_modal_pressed = 0;
-                self.repaint();
+                self.close_update();
             } else if key == VK_RETURN.0 as u32 {
-                if let Some(info) = self.available_update.clone() {
-                    self.open_external(&info.url);
-                }
-                self.update_modal_open = false;
-                self.update_modal_hover = 0;
-                self.update_modal_pressed = 0;
-                self.repaint();
+                self.start_update();
             }
             return;
         }
@@ -7872,12 +7997,11 @@ impl App {
             return true;
         }
         if id == UPDATE_BUTTON {
-            if self.available_update.is_some() {
-                self.popup = 0;
-                self.update_modal_open = true;
-                self.update_modal_hover = 0;
-                self.update_modal_pressed = 0;
-            }
+            self.show_update();
+            return true;
+        }
+        if (APP_FOLDER..=COPIES_FOLDER).contains(&id) {
+            self.open_own_folder(id);
             return true;
         }
         if id == BTN_RADIAL_OPEN {
@@ -10791,7 +10915,7 @@ impl App {
         self.set_controls();
         self.enabled();
         if std::env::var_os("RUTOVA_UPDATE_URL").is_some() {
-            self.available_update = updates::check_for_update(true);
+            self.available_update = updates::check_for_update(0);
             if self.available_update.is_some()
                 && std::env::var_os("RUTOVA_CAPTURE_UPDATE_MODAL").is_some()
             {
@@ -11083,6 +11207,9 @@ mod wiring_tests {
             RELINK_SOURCE,
             UPDATE_BUTTON,
             UPDATE_CHECK,
+            APP_FOLDER,
+            SETTINGS_FOLDER,
+            COPIES_FOLDER,
             CHK_TB_ENABLED,
             BTN_TB_RESTORE,
             BTN_TB_STYLE_BASE,

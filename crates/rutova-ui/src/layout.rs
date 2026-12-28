@@ -85,6 +85,9 @@ pub const WIDGETS_TAB_MINE: i32 = 1;
 pub const WALLPAPER_SOURCE_BASE: i32 = 320;
 pub const UPDATE_BUTTON: i32 = 295;
 pub const UPDATE_CHECK: i32 = 297;
+pub const APP_FOLDER: i32 = 292;
+pub const SETTINGS_FOLDER: i32 = 293;
+pub const COPIES_FOLDER: i32 = 294;
 pub const ZOOM_OUT_BUTTON: i32 = 298;
 pub const ZOOM_IN_BUTTON: i32 = 299;
 pub const INSPECTOR_TAB_BASE: i32 = 265;
@@ -733,8 +736,10 @@ fn settings(p: &mut Page, w: f32, tab: i32) {
             y + 320.0
         }
         SETTINGS_TAB_ABOUT => {
-            p.put(UPDATE_CHECK, pane, 0.0, y, w, 66.0);
-            y + 66.0
+            for (index, id) in [UPDATE_CHECK, APP_FOLDER, SETTINGS_FOLDER, COPIES_FOLDER].into_iter().enumerate() {
+                p.put(id, pane, 0.0, y + index as f32 * 74.0, w, 66.0);
+            }
+            y + 3.0 * 74.0 + 66.0
         }
         _ => {
             p.row(&[147, 280], pane, 0.0, y, w, 112.0);
@@ -922,7 +927,7 @@ mod tests {
         for id in [114, 115, 116, 117, 146, 147, 165, 166, 168, 170, 171, 172, 173, 174, 190]
             .into_iter()
             .chain([280, 281, 282, 283, 284, 285, 286, 287, 288, 289, 290, 291])
-            .chain([super::UPDATE_CHECK])
+            .chain([super::UPDATE_CHECK, super::APP_FOLDER, super::SETTINGS_FOLDER, super::COPIES_FOLDER])
         {
             assert!(settings.contains(&id), "setting {id} can't be reached");
         }

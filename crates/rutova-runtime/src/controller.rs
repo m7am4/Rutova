@@ -110,6 +110,7 @@ const COVERAGE_MESSAGE: u32 = WM_APP + 8;
 const STARTUP_HOUSEKEEPING_MESSAGE: u32 = WM_APP + 11;
 const INBOX_WAKE_MESSAGE: u32 = WM_APP + 12;
 const UI_REFRESH_MESSAGE: u32 = WM_APP + 43;
+const UI_SHOW_UPDATE: u32 = WM_APP + 48;
 const WIDGETS_EVENT_MESSAGE: u32 = WM_APP + 46;
 
 #[derive(Clone, Debug)]
@@ -1383,6 +1384,11 @@ impl Controller {
     }
 
     fn open_ui(&mut self) -> Result<()> {
+        self.show_ui(false)
+    }
+
+    /// `update`: with the window of the new version open.
+    fn show_ui(&mut self, update: bool) -> Result<()> {
         let cls = to_wide(CONTROL_CLASS);
         if let Ok(existing) = unsafe { FindWindowW(PCWSTR(cls.as_ptr()), None) } {
             if !existing.0.is_null() {
@@ -1401,6 +1407,9 @@ impl Controller {
                     };
                     let _ = ShowWindow(existing, cmd);
                     let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(existing);
+                    if update {
+                        let _ = PostMessageW(Some(existing), UI_SHOW_UPDATE, WPARAM(0), LPARAM(0));
+                    }
                 }
                 return Ok(());
             }
@@ -1422,7 +1431,7 @@ impl Controller {
                 Some(self.window),
                 PCWSTR(operation.as_ptr()),
                 PCWSTR(file.as_ptr()),
-                None,
+                if update { windows::core::w!("--update") } else { PCWSTR::null() },
                 PCWSTR(directory.as_ptr()),
                 windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
             )
@@ -5483,7 +5492,7 @@ impl Controller {
                         self.tray_action(action);
                     }
                 } else if rutova_win::tray::is_balloon_click_event(l) {
-                    self.open_update_url();
+                    let _ = self.show_ui(true);
                 }
             }
             QueuedMsg::TrayCommand { id } => {
@@ -5764,7 +5773,7 @@ impl Controller {
                 let _ = self.execute_inner(command, None);
             }
             x if x == TrayAction::OpenUpdate as u32 => {
-                self.open_update_url();
+                let _ = self.show_ui(true);
             }
             x if x == TrayAction::OpenWheel as u32 => {
                 self.radial.open_at_cursor();
@@ -5789,12 +5798,6 @@ impl Controller {
         }
     }
 
-    fn open_update_url(&self) {
-        if let Some(ref info) = self.available_update {
-            let _ = rutova_win::updates::open_https_url(Some(self.window), &info.url);
-        }
-    }
-
     fn service_update_check(&mut self) {
         if self.shutdown || self.update_check_in_flight {
             return;
@@ -5814,7 +5817,7 @@ impl Controller {
         self.update_check_in_flight = true;
         self.last_update_spawn = Some(now);
         std::thread::spawn(|| {
-            let info = rutova_win::updates::check_for_update(false);
+            let info = rutova_win::updates::check_in_background();
             if SHUTDOWN_SIGNALED.load(Ordering::Acquire) {
                 return;
             }

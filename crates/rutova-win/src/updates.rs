@@ -5,10 +5,15 @@ use crate::paths;
 use crate::strings::to_wide;
 use rutova_core::build;
 use rutova_core::updates::{
-    is_newer, parse_release_manifest, should_check, UpdateInfo, UpdateState,
+    is_newer, is_own_release_file, parse_release_manifest, should_check, UpdateInfo, UpdateState,
+    APP_CHECK_SECS, CHECK_INTERVAL_SECS, MAX_SETUP_BYTES,
 };
 use rutova_core::{Error, Result};
 use std::ffi::c_void;
+use std::io::Read;
+use std::os::windows::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::HWND;
@@ -18,10 +23,11 @@ use windows::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER,
     WINHTTP_QUERY_STATUS_CODE,
 };
+use windows::Win32::Security::Cryptography::{BCryptHash, BCRYPT_SHA256_ALG_HANDLE};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-const MAX_MANIFEST_BYTES: usize = 64 * 1024;
+const MAX_MANIFEST_BYTES: usize = 512 * 1024;
 const DEFAULT_TIMEOUT_MS: u32 = 5_000;
 
 struct WinHttpHandle(*mut c_void);
@@ -132,12 +138,24 @@ pub fn current_unix_secs() -> u64 {
 }
 
 pub fn fetch_manifest(url: &str, allow_local_http: bool, timeout_ms: u32) -> Result<String> {
+    let body = fetch(url, allow_local_http, timeout_ms, MAX_MANIFEST_BYTES, &mut |_| true)?;
+    String::from_utf8(body).map_err(|_| Error::new("invalid UTF-8 update payload"))
+}
+
+/// `heard` gets the size so far and stops the download by answering false.
+fn fetch(
+    url: &str,
+    allow_local_http: bool,
+    timeout_ms: u32,
+    limit: usize,
+    heard: &mut dyn FnMut(usize) -> bool,
+) -> Result<Vec<u8>> {
     let ep = parse_endpoint(url, allow_local_http)?;
     let agent = to_wide(&format!("Rutova/{}", build::VERSION));
     let host_w = to_wide(&ep.host);
     let verb_w = to_wide("GET");
     let path_w = to_wide(&ep.path);
-    let headers_w = to_wide("Accept: application/json\r\n");
+    let headers_w = to_wide("Accept: application/json, application/octet-stream\r\n");
 
     let session = WinHttpHandle::wrap(
         unsafe {
@@ -215,7 +233,7 @@ pub fn fetch_manifest(url: &str, allow_local_http: bool, timeout_ms: u32) -> Res
     }
 
     let mut body = Vec::with_capacity(4096);
-    let mut chunk = [0u8; 4096];
+    let mut chunk = vec![0u8; 32 * 1024];
     loop {
         let mut read: u32 = 0;
         unsafe {
@@ -230,14 +248,15 @@ pub fn fetch_manifest(url: &str, allow_local_http: bool, timeout_ms: u32) -> Res
         if read == 0 {
             break;
         }
-        let take = (read as usize).min(MAX_MANIFEST_BYTES.saturating_sub(body.len()));
-        body.extend_from_slice(&chunk[..take]);
-        if body.len() >= MAX_MANIFEST_BYTES {
-            break;
+        if body.len() + read as usize > limit {
+            return Err(Error::new("the answer is too large"));
+        }
+        body.extend_from_slice(&chunk[..read as usize]);
+        if !heard(body.len()) {
+            return Err(Error::new("stopped"));
         }
     }
-
-    String::from_utf8(body).map_err(|_| Error::new("invalid UTF-8 update payload"))
+    Ok(body)
 }
 
 pub fn load_state() -> UpdateState {
@@ -257,11 +276,19 @@ pub fn save_state(state: &UpdateState) {
     }
 }
 
-pub fn check_for_update(forced: bool) -> Option<UpdateInfo> {
+pub fn check_in_background() -> Option<UpdateInfo> {
+    check_for_update(CHECK_INTERVAL_SECS)
+}
+
+pub fn check_from_app() -> Option<UpdateInfo> {
+    check_for_update(APP_CHECK_SECS)
+}
+
+pub fn check_for_update(every: u64) -> Option<UpdateInfo> {
     let (endpoint, is_override) = resolve_endpoint();
     let now = current_unix_secs();
     let mut state = load_state();
-    if !should_check(&state, now, forced || is_override) {
+    if !should_check(&state, now, if is_override { 0 } else { every }) {
         return state
             .available
             .clone()
@@ -300,6 +327,89 @@ pub fn check_now() -> Result<Option<UpdateInfo>> {
     Ok(found)
 }
 
+// Installing an update
+
+fn sha256_hex(bytes: &[u8]) -> Result<String> {
+    let mut out = [0u8; 32];
+    let status = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, bytes, &mut out) };
+    if status.is_err() {
+        return Err(Error::new("could not check the update"));
+    }
+    Ok(out.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn updates_folder() -> Result<PathBuf> {
+    Ok(paths::data_directory()?.join("Updates"))
+}
+
+/// Removes installers that have done their work.
+pub fn clear_downloads() {
+    let Some(files) = updates_folder().ok().and_then(|dir| std::fs::read_dir(dir).ok()) else {
+        return;
+    };
+    for file in files.flatten() {
+        if file.file_name().to_string_lossy().starts_with("Rutova-Setup-") {
+            let _ = std::fs::remove_file(file.path());
+        }
+    }
+}
+
+/// Downloads the installer of `info` and checks it. `percent` hears how far it is.
+pub fn download_setup(info: &UpdateInfo, stop: &AtomicBool, percent: &dyn Fn(u32)) -> Result<PathBuf> {
+    // A release can be seen a moment before its installer is there.
+    let fresh = if info.setup.is_none() { check_now()? } else { None };
+    let info = fresh.as_ref().unwrap_or(info);
+    let setup = info
+        .setup
+        .as_ref()
+        .ok_or_else(|| Error::new("The installer is not there yet. Try again later."))?;
+    let local_test = cfg!(debug_assertions) && resolve_endpoint().1;
+    if !local_test && !is_own_release_file(&setup.url, build::UPDATE_URL) {
+        return Err(Error::new("The installer is not from Rutova."));
+    }
+    if setup.size > MAX_SETUP_BYTES {
+        return Err(Error::new("The installer is too large."));
+    }
+    let mut last = u32::MAX;
+    let bytes = fetch(&setup.url, local_test, 20_000, setup.size as usize, &mut |got| {
+        let now = (got as u64 * 100 / setup.size.max(1)) as u32;
+        if now != last {
+            last = now;
+            percent(now);
+        }
+        !stop.load(Ordering::Relaxed)
+    })
+    .map_err(|_| Error::new("The download stopped. Check your connection."))?;
+    if bytes.len() as u64 != setup.size || sha256_hex(&bytes)? != setup.sha256 {
+        return Err(Error::new("The download was damaged. Try again."));
+    }
+    let dir = updates_folder()?;
+    std::fs::create_dir_all(&dir).map_err(|_| Error::new("The update could not be saved."))?;
+    clear_downloads();
+    let path = dir.join(format!("Rutova-Setup-{}.exe", info.version));
+    std::fs::write(&path, &bytes).map_err(|_| Error::new("The update could not be saved."))?;
+    run_setup(&path, &setup.sha256)?;
+    Ok(path)
+}
+
+/// Checks the saved file once more and starts it while nothing else can change it.
+fn run_setup(path: &Path, sha256: &str) -> Result<()> {
+    const SHARE_READ: u32 = 1;
+    let failed = |_| Error::new("Windows did not let the update start.");
+    let mut held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(SHARE_READ)
+        .open(path)
+        .map_err(failed)?;
+    let mut bytes = Vec::new();
+    held.read_to_end(&mut bytes).map_err(failed)?;
+    if sha256_hex(&bytes)? != sha256 {
+        return Err(Error::new("The download was damaged. Try again."));
+    }
+    std::process::Command::new(path).arg("--update").spawn().map_err(failed)?;
+    Ok(())
+}
+
 pub fn open_https_url(hwnd: Option<HWND>, url: &str) -> bool {
     let cleaned = rutova_core::updates::sanitize_release_url(url, "");
     if !build::safe_link(&cleaned) {
@@ -323,6 +433,23 @@ pub fn open_https_url(hwnd: Option<HWND>, url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_fingerprint_of_a_file_is_right() {
+        assert_eq!(
+            sha256_hex(b"abc").unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn a_changed_installer_never_starts() {
+        let path = std::env::temp_dir().join(format!("Rutova-Setup-test-{}.exe", std::process::id()));
+        std::fs::write(&path, b"not the installer").unwrap();
+        let answer = run_setup(&path, &"0".repeat(64));
+        let _ = std::fs::remove_file(&path);
+        assert!(answer.unwrap_err().to_string().contains("damaged"));
+    }
 
     #[test]
     fn parse_endpoint_enforces_https_or_explicit_local_override() {

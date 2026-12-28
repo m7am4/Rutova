@@ -679,11 +679,21 @@ pub fn update_modal_hit(x: f32, y: f32, win_w: f32, win_h: f32) -> i32 {
     }
 }
 
+/// How far an update is.
+#[derive(Clone, Debug, PartialEq)]
+pub enum UpdateStep {
+    Ready,
+    Getting(u32),
+    Starting,
+    Failed(String),
+}
+
 pub fn update_modal(
     c: &mut Canvas,
     win_w: f32,
     win_h: f32,
     info: &rutova_core::updates::UpdateInfo,
+    step: &UpdateStep,
     hover_hit: i32,
     pressed_hit: i32,
 ) {
@@ -701,27 +711,38 @@ pub fn update_modal(
         .filter(|line| !line.is_empty())
         .collect();
     if lines.is_empty() {
-        lines.push("A newer version is on the download page.");
+        lines.push("Your wallpapers and settings stay as they are.");
     }
     for (index, line) in lines.into_iter().enumerate() {
         let y = m.card.y + 72.0 + index as f32 * 32.0;
-        if y + 28.0 > m.download.y - 10.0 {
+        if y + 28.0 > m.download.y - 36.0 {
             break;
         }
         c.dot(x + 4.0, y + 12.0, 3.0, QUIET);
         c.label(line, Rect::new(x + 18.0, y, w - 18.0, 24.0), 12.0, WHITE, false, false);
     }
 
+    let (note, main, busy) = match step {
+        UpdateStep::Ready => (String::new(), "Update now".to_string(), false),
+        UpdateStep::Getting(done) => (
+            "Rutova closes and opens again by itself.".into(),
+            format!("Downloading {done}%"),
+            true,
+        ),
+        UpdateStep::Starting => ("Rutova closes and opens again by itself.".into(), "Installing…".into(), true),
+        UpdateStep::Failed(why) => (why.clone(), "Try again".into(), false),
+    };
+    c.label(&note, Rect::new(x, m.download.y - 32.0, w, 22.0), 11.5, QUIET, false, false);
     for (spot, r, id, label) in [
-        (1, m.download, 0, "Open the download page"),
-        (2, m.later, 0, "Later"),
+        (1, m.download, 0, main.as_str()),
+        (2, m.later, 0, if busy { "Cancel" } else { "Later" }),
         (3, m.close, 290, ""),
     ] {
         let share = |hit: i32| if hit == spot { 1.0 } else { 0.0 };
         let button = Component {
             id,
             label: label.into(),
-            enabled: true,
+            enabled: spot != 1 || !busy,
             primary: spot == 1,
             hover_t: share(hover_hit),
             press_t: share(pressed_hit),

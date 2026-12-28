@@ -890,6 +890,7 @@ internal sealed class SetupWizard : Form
                     wizard.Close();
                     return 0;
                 }
+                if (args.Length == 1 && args[0] == "--update") wizard.UpdateByItself();
                 Application.Run(wizard);
             }
             return 0;
@@ -1457,6 +1458,42 @@ internal sealed class SetupWizard : Form
         }
         AcceptButton = _nextBtn;
         CancelButton = _working ? null : _cancelBtn;
+    }
+
+    // Started by the app: keep every choice, replace the old version and open it again.
+    private void UpdateByItself()
+    {
+        _chkStartMenu.Checked = ShortcutExists(Environment.SpecialFolder.Programs);
+        _chkDesktop.Checked = ShortcutExists(Environment.SpecialFolder.DesktopDirectory);
+        Shown += async delegate {
+            SetPage(2);
+            _working = true;
+            SetStage(0.1, "Waiting for Rutova to close...");
+            await Task.Run(delegate { WaitForAppExit(20000); });
+            _working = false;
+            await RunInstall();
+            if (_page != 3) return;
+            try {
+                Process.Start(new ProcessStartInfo(Path.Combine(_selectedDestination, "Rutova.exe")) { UseShellExecute = true, WorkingDirectory = _selectedDestination });
+                Close();
+            } catch { }
+        };
+    }
+
+    static bool ShortcutExists(Environment.SpecialFolder folder)
+    {
+        return File.Exists(Path.Combine(Environment.GetFolderPath(folder), "Rutova.lnk"));
+    }
+
+    static void WaitForAppExit(int milliseconds)
+    {
+        var clock = Stopwatch.StartNew();
+        while (clock.ElapsedMilliseconds < milliseconds) {
+            Process[] open = Process.GetProcessesByName("Rutova");
+            foreach (var p in open) p.Dispose();
+            if (open.Length == 0) return;
+            System.Threading.Thread.Sleep(200);
+        }
     }
 
     private void SetStage(double progressTarget, string stageText)
