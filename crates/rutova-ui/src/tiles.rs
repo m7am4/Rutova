@@ -91,6 +91,7 @@ fn face(id: i32) -> Option<Face> {
         SEARCH_ON => (sign::SEARCH, "Search bar", "On", "Off"),
         SEARCH_ONLINE => ('\u{E774}', "Online answers", "Weather, money, shares and translations", "Off"),
         SEARCH_SOUND => ('\u{EA8F}', "Sound", "At the end", "Off"),
+        PHOTO_ENHANCE => ('\u{E790}', "Enhance small photos", "On", "Off"),
         260 => (sign::MUTE, "Mute", "On", "Off"),
         263 => (sign::SOUND, "Other sound", "Mutes it", "Off"),
         264 => (sign::FULL, "Full screen", "Mutes it", "Off"),
@@ -104,8 +105,6 @@ fn face(id: i32) -> Option<Face> {
 /// Name of a setting whose tile shows its value:
 pub fn setting_name(id: i32) -> &'static str {
     match id {
-        104 => "Screen",
-        255 => "With more than one screen",
         114 => "A game or video fills the screen",
         115 => "You use another app",
         116 => "Windows cover the desktop",
@@ -148,6 +147,7 @@ fn action_sign(id: i32, label: &str) -> Option<char> {
         UPDATE_BUTTON => sign::DOWN,
         ADJUST_BUTTON if label == "Done" => sign::CLOSE,
         ADJUST_BUTTON => sign::ADJUST,
+        135 => sign::UNDO,
         102 if label.starts_with("Pause") => sign::PAUSE,
         102 | 162 | 171 | 172 => sign::PLAY,
         103 | DESKTOP_UNDO_BUTTON => sign::UNDO,
@@ -256,6 +256,9 @@ pub fn button(c: &mut Canvas, r: Rect, v: &Component) {
     if is_style(v.id) {
         return style(c, r, v);
     }
+    if is_screen(v.id) {
+        return screen(c, r, v);
+    }
     if (522..=527).contains(&v.id) {
         return colour(c, r, v);
     }
@@ -264,6 +267,11 @@ pub fn button(c: &mut Canvas, r: Rect, v: &Component) {
     let ink = inks(v, on);
     if let Some(sign) = bare_sign(v) {
         c.symbol(sign, r, 15.0, ink.0);
+        return;
+    }
+    if (SCREEN_MODE_BASE..SCREEN_MODE_BASE + 3).contains(&v.id) {
+        mode_picture(c, r, v.id - SCREEN_MODE_BASE, ink.0);
+        c.label(&v.label, Rect::new(r.x, r.bottom() - 27.0, r.w, 20.0), 10.5, ink.0, v.selected, true);
         return;
     }
     if (245..=247).contains(&v.id) || v.id == 254 {
@@ -380,6 +388,48 @@ fn colour(c: &mut Canvas, r: Rect, v: &Component) {
     ring(c, r, v, 0.0);
     let swatch = WIDGET_ACCENT_PRESETS.get((v.id - 522) as usize).map_or(WHITE, |preset| preset.1);
     c.dot(r.x + r.w / 2.0, r.y + r.h / 2.0, 7.0 + v.on_t, if v.enabled { swatch } else { OFF_TEXT });
+}
+
+pub fn is_screen(id: i32) -> bool {
+    (SCREEN_BASE..SCREEN_BASE + MOST_SCREENS as i32).contains(&id)
+}
+
+/// One of your screens with its wallpaper; the ones that change are bright.
+fn screen(c: &mut Canvas, r: Rect, v: &Component) {
+    let corner = 8.0f32.min(r.h / 4.0);
+    match &v.image {
+        Some(picture) => c.image_rounded(picture, r, corner),
+        None => c.fill(r, mix(TILE, TILE_LIT, v.hover_t), corner),
+    }
+    let shade = 0.55 * (1.0 - v.on_t) * (1.0 - 0.5 * v.hover_t);
+    if v.image.is_some() && shade > 0.0 {
+        c.fill_rgba(r, 0x000000, shade, corner);
+    }
+    let number = v.label.split(' ').next().unwrap_or("");
+    let (text, w) = if r.w >= 124.0 { (v.label.as_str(), 100.0) } else { (number, 22.0) };
+    let tag = Rect::new(r.x + 6.0, r.bottom() - 26.0, w, 20.0);
+    c.fill(tag, mix(0x141416, WHITE, v.on_t), 10.0);
+    c.label(text, tag, 10.0, mix(WHITE, INK, v.on_t), true, true);
+    ring(c, r, v, 0.0);
+}
+
+/// Two screens: each its own picture, the same one twice, or one across both.
+fn mode_picture(c: &mut Canvas, r: Rect, mode: i32, ink: u32) {
+    let (w, h, gap) = (25.0, 18.0, 4.0);
+    let (x, y) = (r.x + r.w / 2.0 - w - gap / 2.0, r.y + 14.0);
+    for index in 0..2 {
+        let one = Rect::new(x + index as f32 * (w + gap), y, w, h);
+        c.border(one, ink, 1.4, 4.0);
+        let (cx, cy) = (one.x + w / 2.0, y + h / 2.0);
+        match (mode, index) {
+            (0, 0) | (1, _) => c.dot(cx, cy, 4.5, ink),
+            (0, _) => c.fill(Rect::new(cx - 4.5, cy - 4.5, 9.0, 9.0), ink, 1.5),
+            _ => {}
+        }
+    }
+    if mode == 2 {
+        c.fill(Rect::new(x + 6.0, y + h / 2.0 - 3.5, 2.0 * w + gap - 12.0, 7.0), ink, 3.5);
+    }
 }
 
 /// How a picture sits on a screen.

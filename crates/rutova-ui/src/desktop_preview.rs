@@ -544,7 +544,7 @@ mod tests {
     #[test]
     fn the_camera_stays_on_the_wallpaper_and_shows_its_subject() {
         for (width, height) in [(1040.0, 580.0), (1160.0, 620.0), (1500.0, 900.0), (1920.0, 1080.0)] {
-            let screen = layout(width, height, PAGE_DESKTOP, 0).preview;
+            let screen = layout(width, height, PAGE_DESKTOP, 0, &[]).preview;
             let bar_h = bar_height(screen);
             for size in ["windows", "compact", "wide"] {
                 let sm = StartMenuSettings {
@@ -599,7 +599,7 @@ mod tests {
     #[test]
     fn the_wheel_fits_whatever_is_on_it() {
         for (width, height) in [(1040.0, 580.0), (1500.0, 900.0)] {
-            let area = layout(width, height, PAGE_DESKTOP, DESKTOP_TAB_WHEEL).desk;
+            let area = layout(width, height, PAGE_DESKTOP, DESKTOP_TAB_WHEEL, &[]).desk;
             for radius in [105, 138, 190] {
                 for count in 1..=12 {
                     let tiles = wheel_tiles(area, radius, count, 1.0);

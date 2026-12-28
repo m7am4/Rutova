@@ -1089,6 +1089,7 @@ fn main() -> Result<()> {
             &static4k,
             &mapping,
             "fill",
+            false,
             Some(&out_dir),
         )?;
         let t1 = Instant::now();
@@ -1097,6 +1098,7 @@ fn main() -> Result<()> {
                 &static4k,
                 &mapping,
                 "fill",
+                false,
                 Some(&out_dir),
             )?;
         }

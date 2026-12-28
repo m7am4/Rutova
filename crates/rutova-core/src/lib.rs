@@ -7,6 +7,7 @@ pub mod blocker;
 pub mod build;
 pub mod config;
 pub mod coverage;
+pub mod enhance;
 pub mod error;
 pub mod host;
 pub mod ipc;

@@ -327,6 +327,22 @@ pub struct Controller {
     logical_cpus: u32,
 }
 
+/// The wallpaper of one screen, as the player needs it.
+fn target_asset(config: &Config, assignment: &OutputAssignment) -> Config {
+    let mut asset = config.clone();
+    asset.kind = infer_media_kind(&assignment.path).into();
+    asset.assignments.clear();
+    asset.path = assignment.path.clone();
+    asset.poster = assignment.poster.clone();
+    asset.fit = assignment.fit.clone();
+    asset.settings = assignment.settings.clone();
+    asset
+}
+
+fn enhances(assignment: &OutputAssignment) -> bool {
+    assignment.settings.enhance && assignment.fit != "center"
+}
+
 impl Controller {
     pub fn create() -> Result<Box<Self>> {
         let directory = paths::data_directory()?;
@@ -2045,13 +2061,7 @@ impl Controller {
                 || target.assignment.fit != assignment.fit
                 || target.assignment.settings != assignment.settings;
             if changed {
-                let mut asset = self.config.clone();
-                asset.kind = infer_media_kind(&assignment.path).into();
-                asset.assignments.clear();
-                asset.path = assignment.path.clone();
-                asset.poster = assignment.poster.clone();
-                asset.fit = assignment.fit.clone();
-                asset.settings = assignment.settings.clone();
+                let asset = target_asset(&self.config, &assignment);
                 let preloaded = self.preloader.take(&assignment.path);
                 requests.push(MediaSwapRequest {
                     output: target.media.identity,
@@ -2112,9 +2122,51 @@ impl Controller {
         true
     }
 
+    /// Loads the photos again on the screens where the enhancer was turned on or off.
+    fn reload_photos(&mut self, before: &[bool]) {
+        let conserving = self.conserving();
+        let transition_ms = self.config.settings.behavior.transition_ms;
+        let mut requests = Vec::new();
+        let mut changed = Vec::new();
+        for (index, (target, was)) in self.targets.iter().zip(before).enumerate() {
+            if !target.dynamic
+                || infer_media_kind(&target.assignment.path) != "image"
+                || enhances(&target.assignment) == *was
+            {
+                continue;
+            }
+            requests.push(MediaSwapRequest {
+                output: target.media.identity,
+                assignment: target_asset(&self.config, &target.assignment),
+                fit: target.assignment.fit.clone(),
+                effective_rate: target.assignment.settings.effective_rate(conserving),
+                transition_ms,
+                preloaded: None,
+            });
+            changed.push(index);
+        }
+        let Some(media) = self.media.as_ref().filter(|_| !requests.is_empty()) else {
+            return;
+        };
+        if media.swap_media(requests).is_err() {
+            self.request_rebuild("photo enhancer");
+            return;
+        }
+        for index in changed {
+            let target = &self.targets[index];
+            let _ = self.poster_for(&target.mapping, &target.assignment);
+        }
+    }
+
     fn poster_for(&self, mapping: &OutputMapping, assignment: &OutputAssignment) -> Result<()> {
         let poster = std::path::Path::new(&assignment.poster);
-        let image = imaging::compose_output_poster(poster, mapping, &assignment.fit, None)?;
+        let image = imaging::compose_output_poster(
+            poster,
+            mapping,
+            &assignment.fit,
+            assignment.settings.enhance && assignment.poster == assignment.path,
+            None,
+        )?;
         if let Err(reason) = wallpaper::install_managed_poster_detailed(mapping, &image.to_string_lossy())? {
             return Err(Error::new(reason));
         }
@@ -2691,13 +2743,7 @@ impl Controller {
             if !target.dynamic {
                 continue;
             }
-            let mut asset = self.config.clone();
-            asset.kind = infer_media_kind(&target.assignment.path).into();
-            asset.assignments.clear();
-            asset.path = target.assignment.path.clone();
-            asset.poster = target.assignment.poster.clone();
-            asset.fit = target.assignment.fit.clone();
-            asset.settings = target.assignment.settings.clone();
+            let asset = target_asset(&self.config, &target.assignment);
             let binding = Binding {
                 window: target.host.window(),
                 output: target.media.clone(),
@@ -3538,6 +3584,7 @@ impl Controller {
                 if broadcast || self.config.assignments.len() <= 1 || self.targets.len() <= 1 {
                     self.config.fit = command.fit.clone();
                 }
+                let before: Vec<bool> = self.targets.iter().map(|t| enhances(&t.assignment)).collect();
                 let mut target_id = None;
                 for t in &mut self.targets {
                     if matches_monitor(&t.mapping.monitor) {
@@ -3556,6 +3603,7 @@ impl Controller {
                 if let Some(media) = &self.media {
                     media.set_fit(target_id, &command.fit);
                 }
+                self.reload_photos(&before);
                 self.persist_status();
                 Ok(self.snapshot(false))
             }
@@ -3571,6 +3619,7 @@ impl Controller {
                             .all(|t| t.dynamic && t.assignment.path == self.config.path);
                     if matches!(self.config.monitor_mode.as_str(), "span" | "duplicate")
                         && all_same_media
+                        && self.config.kind != "image"
                     {
                         if let Some(media) = &self.media {
                             if self.config.monitor_mode == "span" {
@@ -3649,6 +3698,7 @@ impl Controller {
                 } else {
                     self.config.settings = command.settings.clone();
                 }
+                let before: Vec<bool> = self.targets.iter().map(|t| enhances(&t.assignment)).collect();
                 for target in &mut self.targets {
                     if matches_monitor(&target.mapping.monitor) {
                         target.assignment.settings = command.settings.clone();
@@ -3681,6 +3731,7 @@ impl Controller {
                         self.service_auto_switch(AutoSwitchTrigger::UserConfigChanged);
                     }
                 }
+                self.reload_photos(&before);
                 self.power_policy();
                 self.publish_policy(true);
                 self.persist_status();

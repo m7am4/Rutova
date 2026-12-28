@@ -113,7 +113,6 @@ const BROWSE: i32 = 100;
 const APPLY: i32 = 101;
 const PAUSE_BUTTON: i32 = 102;
 const STOP_BUTTON: i32 = 103;
-const OUTPUT_COMBO: i32 = 104;
 const STATUS_TITLE: i32 = 108;
 const STATUS_DETAIL: i32 = 109;
 const LIBRARY_LIST: i32 = 110;
@@ -177,7 +176,6 @@ const FIT_STRETCH: i32 = 247;
 const SPEED_SLIDER: i32 = 248;
 const SPEED_VALUE: i32 = 249;
 const FIT_CENTER: i32 = 254;
-const MONITOR_MODE_COMBO: i32 = 255;
 const FPS_CAP_NATIVE: i32 = 256;
 const FPS_CAP_30: i32 = 257;
 const FPS_CAP_60: i32 = 258;
@@ -853,6 +851,11 @@ fn set_clipboard_text(window: HWND, text: &str) {
     }
 }
 
+/// Only photos that fill more than their own size get help.
+fn wants_enhance(settings: &PlaybackSettings, fit: &str, path: &str) -> bool {
+    settings.enhance && fit != "center" && media_jobs::media_kind_for_path(Path::new(path)) == "image"
+}
+
 fn text(value: &Json, key: &str, fallback: &str) -> String {
     value
         .str_field(key)
@@ -1234,7 +1237,6 @@ fn control_specs() -> Vec<(Kind, &'static str, i32)> {
         (Kind::Button, "Add wallpaper", BROWSE),
         (Kind::Button, "Remove", REMOVE_ITEM),
         (Kind::List, "", LIBRARY_LIST),
-        (Kind::Combo, "", OUTPUT_COMBO),
         (Kind::Button, "Apply wallpaper", APPLY),
         (Kind::Label, "Checking status…", STATUS_TITLE),
         (Kind::Label, "", STATUS_DETAIL),
@@ -1286,7 +1288,18 @@ fn control_specs() -> Vec<(Kind, &'static str, i32)> {
         (Kind::Button, "Fit", FIT_FIT),
         (Kind::Button, "Stretch", FIT_STRETCH),
         (Kind::Button, "Center", FIT_CENTER),
-        (Kind::Combo, "", MONITOR_MODE_COMBO),
+        (Kind::Button, "", layout::SCREEN_BASE),
+        (Kind::Button, "", layout::SCREEN_BASE + 1),
+        (Kind::Button, "", layout::SCREEN_BASE + 2),
+        (Kind::Button, "", layout::SCREEN_BASE + 3),
+        (Kind::Button, "", layout::SCREEN_BASE + 4),
+        (Kind::Button, "", layout::SCREEN_BASE + 5),
+        (Kind::Button, "", layout::SCREEN_BASE + 6),
+        (Kind::Button, "", layout::SCREEN_BASE + 7),
+        (Kind::Button, "Each its own", layout::SCREEN_MODE_BASE),
+        (Kind::Button, "Same on all", layout::SCREEN_MODE_BASE + 1),
+        (Kind::Button, "One across all", layout::SCREEN_MODE_BASE + 2),
+        (Kind::Button, "[x] Enhance small photos", layout::PHOTO_ENHANCE),
         (Kind::Button, "Native", FPS_CAP_NATIVE),
         (Kind::Button, "30", FPS_CAP_30),
         (Kind::Button, "60", FPS_CAP_60),
@@ -1573,19 +1586,6 @@ impl App {
             ];
             widget.selected = optimizer_index;
         }
-        let mode_index = match self.monitor_mode.as_str() {
-            "duplicate" => 1,
-            "span" => 2,
-            _ => 0,
-        };
-        if let Some(widget) = self.control_mut(MONITOR_MODE_COMBO) {
-            widget.items = vec![
-                "Per-Monitor (Independent)".into(),
-                "Duplicate (All Displays)".into(),
-                "Span (Ultra-Wide)".into(),
-            ];
-            widget.selected = mode_index;
-        }
         if let Some(widget) = self.control_mut(SEARCH_BOX) {
             widget.hint = "Search…".into();
             widget.name = "Search wallpapers".into();
@@ -1736,8 +1736,9 @@ impl App {
             widget.hint = "Type here".into();
         }
         for (id, name) in [
-            (OUTPUT_COMBO, "Display"),
-            (MONITOR_MODE_COMBO, "Multi-monitor mode"),
+            (layout::SCREEN_MODE_BASE, "Each screen has its own wallpaper"),
+            (layout::SCREEN_MODE_BASE + 1, "The same wallpaper on all screens"),
+            (layout::SCREEN_MODE_BASE + 2, "One wallpaper across all screens"),
             (FIT_CENTER, "Center"),
             (FPS_CAP_NATIVE, "Native FPS"),
             (FPS_CAP_30, "30 FPS cap"),
@@ -2468,6 +2469,7 @@ impl App {
             rect.bottom as f32 * 96.0 / self.dpi as f32,
             self.page,
             self.page_tab(),
+            &self.screen_bounds(),
         );
         for widget in self.controls.values_mut() {
             widget.visible = false;
@@ -3877,13 +3879,9 @@ impl App {
             }
             self.set(225 + index, &visuals[index as usize].to_string());
         }
-        let mode_index = match self.monitor_mode.as_str() {
-            "duplicate" => 1,
-            "span" => 2,
-            _ => 0,
-        };
-        if let Some(widget) = self.control_mut(MONITOR_MODE_COMBO) {
-            widget.selected = mode_index;
+        let enhance = self.settings.enhance;
+        if let Some(widget) = self.control_mut(layout::PHOTO_ENHANCE) {
+            widget.text = format!("[{}] Enhance small photos", if enhance { "x" } else { " " });
         }
         let muted = self.settings.audio.muted;
         let auto_other = self.settings.audio.auto_mute_other_audio;
@@ -4406,6 +4404,12 @@ impl App {
     }
 
     fn switch_output(&mut self, monitor: &str) {
+        self.show_output(monitor);
+        self.job("status", false);
+    }
+
+    /// Loads the wallpaper and settings kept for that screen.
+    fn show_output(&mut self, monitor: &str) {
         self.save();
         self.selected_output = monitor.to_string();
         let canonical = self.canonical_output_key(monitor);
@@ -4432,7 +4436,6 @@ impl App {
             }
         }
         self.save();
-        self.job("status", false);
     }
 
     fn live_settings(&mut self) {
@@ -4446,29 +4449,8 @@ impl App {
     }
 
     fn map_outputs(&mut self, outputs: Vec<OutputMapping>) {
-        self.outputs = outputs;
+        self.outputs = if self.still_capture { pretend_screens(outputs) } else { outputs };
         self.reconcile_drafts();
-        let mut items = Vec::new();
-        let primary = resolve_target(PRIMARY_TARGET, "", &self.outputs, true);
-        let mut primary_label = "Primary display".to_string();
-        if let Some(primary) = primary {
-            primary_label += &format!(
-                "   ·   {} × {}",
-                primary.bounds.right - primary.bounds.left,
-                primary.bounds.bottom - primary.bounds.top
-            );
-        } else {
-            primary_label += " · waiting";
-        }
-        items.push(primary_label);
-        items.push("All supported displays".into());
-        let mut selected = if self.selected_output == PRIMARY_TARGET {
-            0
-        } else {
-            1
-        };
-        let mut resolved =
-            self.selected_output.is_empty() || self.selected_output == PRIMARY_TARGET;
         let identity = self
             .drafts
             .get(&self.selected_output)
@@ -4494,30 +4476,66 @@ impl App {
                 self.save();
             }
         }
-        for (index, mapping) in self.outputs.iter().enumerate() {
-            items.push(format!(
-                "Display {}{}   ·   {} × {}",
-                index + 1,
-                if mapping.primary { " (Primary)" } else { "" },
-                mapping.bounds.right - mapping.bounds.left,
-                mapping.bounds.bottom - mapping.bounds.top
-            ));
-            if self.selected_output != PRIMARY_TARGET
-                && chosen
-                    .map(|chosen| chosen.monitor == mapping.monitor)
-                    .unwrap_or(false)
-            {
-                selected = index as i32 + 2;
-                resolved = true;
+        let waiting = !self.selected_output.is_empty() && self.selected_output != PRIMARY_TARGET && chosen.is_none();
+        if waiting && !self.outputs.is_empty() {
+            self.show_output(PRIMARY_TARGET);
+        }
+        for index in 0..layout::MOST_SCREENS {
+            let (label, name) = self.outputs.get(index).map_or_else(Default::default, |mapping| {
+                let b = mapping.bounds;
+                let size = format!("{} × {}", b.right - b.left, b.bottom - b.top);
+                let main = if mapping.primary { ", your main screen" } else { "" };
+                (format!("{}  {size}", index + 1), format!("Screen {}, {size}{main}", index + 1))
+            });
+            if let Some(widget) = self.control_mut(layout::SCREEN_BASE + index as i32) {
+                (widget.text, widget.name) = (label, name);
             }
         }
-        if !resolved {
-            items.push("Selected display unresolved · waiting".into());
-            selected = self.outputs.len() as i32 + 2;
+        self.place();
+    }
+
+    // ---- Screens ----
+
+    fn screen_bounds(&self) -> Vec<[i32; 4]> {
+        self.outputs.iter().map(|m| [m.bounds.left, m.bounds.top, m.bounds.right, m.bounds.bottom]).collect()
+    }
+
+    /// Whether the choices beside the picture change this screen.
+    fn screen_selected(&self, id: i32) -> bool {
+        let Some(mapping) = self.outputs.get((id - layout::SCREEN_BASE) as usize) else {
+            return false;
+        };
+        self.monitor_mode != "per-monitor"
+            || self.selected_output.is_empty()
+            || self.selected_output == mapping.monitor
+            || (self.selected_output == PRIMARY_TARGET && mapping.primary)
+    }
+
+    fn screen_picture(&self, id: i32) -> Option<Arc<Still>> {
+        if self.screen_selected(id) {
+            return self.preview_bitmap.clone();
         }
-        if let Some(widget) = self.control_mut(OUTPUT_COMBO) {
-            widget.items = items;
-            widget.selected = selected;
+        let mapping = self.outputs.get((id - layout::SCREEN_BASE) as usize)?;
+        let entry = self.library.find(&self.drafts.get(&mapping.monitor)?.path)?;
+        self.library_bitmaps.get(&text(&self.library.entries[entry], "poster", "")).cloned()
+    }
+
+    /// True when the chosen photo is smaller than its screen and will be made clearer.
+    fn photo_enhanced(&self) -> bool {
+        let screen = self.analysis_display().map_or((1920, 1080), |m| {
+            ((m.bounds.right - m.bounds.left) as u32, (m.bounds.bottom - m.bounds.top) as u32)
+        });
+        let size = (number(&self.preview, "width") as u32, number(&self.preview, "height") as u32);
+        wants_enhance(&self.settings, &self.fit, &self.path)
+            && rutova_core::enhance::target_size(size.0, size.1, screen).is_some()
+    }
+
+    /// Reads the preview again so that it shows the photo with or without help.
+    fn refresh_photo(&mut self) {
+        self.preview_path.clear();
+        self.still_dirty = true;
+        if !self.busy {
+            self.job("preview-still", false);
         }
     }
 
@@ -4589,7 +4607,11 @@ impl App {
                 format!("{:.1} MB", bytes / 1_048_576.0)
             };
             view.codec = text(&self.preview, "codec", "—");
-            view.compatibility = text(&self.preview, "compatibility", "Checked on Apply");
+            view.compatibility = if self.photo_enhanced() {
+                "Enhanced for your screen".into()
+            } else {
+                text(&self.preview, "compatibility", "Checked on Apply")
+            };
         } else {
             view.resolution = "—".into();
             view.rate = "—".into();
@@ -5080,6 +5102,10 @@ impl App {
                     || widget.id == layout::SEARCH_TAB_BASE + self.search_tab
                     || (widget.id == DESKTOP_WHEEL_TAB_BUTTON
                         && self.desktop_tab == DESKTOP_TAB_WHEEL)
+                    || (tiles::is_screen(widget.id) && self.screen_selected(widget.id))
+                    || (widget.id == layout::SCREEN_MODE_BASE && self.monitor_mode == "per-monitor")
+                    || (widget.id == layout::SCREEN_MODE_BASE + 1 && self.monitor_mode == "duplicate")
+                    || (widget.id == layout::SCREEN_MODE_BASE + 2 && self.monitor_mode == "span")
                     || (widget.id == FIT_FILL && self.fit == "fill")
                     || (widget.id == FIT_FIT && self.fit == "fit")
                     || (widget.id == FIT_STRETCH && self.fit == "stretch")
@@ -5179,6 +5205,9 @@ impl App {
                 component.on_t = self.motion.at((widget.id, -1, Part::On), picked);
                 if tiles::is_style(widget.id) {
                     component.image = self.preview_bitmap.clone();
+                }
+                if tiles::is_screen(widget.id) {
+                    component.image = self.screen_picture(widget.id);
                 }
                 tiles::button(&mut self.canvas, rect, &component);
             }
@@ -6517,31 +6546,6 @@ impl App {
         if notification == CBN_SELCHANGE {
             let index = self.control(id).map(|widget| widget.selected).unwrap_or(-1);
             match id {
-                MONITOR_MODE_COMBO => {
-                    self.monitor_mode = match index {
-                        1 => "duplicate",
-                        2 => "span",
-                        _ => "per-monitor",
-                    }
-                    .into();
-                    self.save();
-                    if self.running {
-                        self.job("monitor-mode", false);
-                    }
-                }
-                OUTPUT_COMBO => {
-                    let monitor = if index == 0 {
-                        PRIMARY_TARGET.to_string()
-                    } else if index == 1 {
-                        String::new()
-                    } else {
-                        self.outputs
-                            .get((index - 2).max(0) as usize)
-                            .map(|mapping| mapping.monitor.clone())
-                            .unwrap_or_default()
-                    };
-                    self.switch_output(&monitor);
-                }
                 layout::SEARCH_ENGINE => self.search_engine_picked(index),
                 layout::SEARCH_KEEP => self.search_keep_picked(index),
                 layout::SEARCH_FILES => self.search_files_picked(index),
@@ -7706,6 +7710,34 @@ impl App {
     }
 
     fn product_action(&mut self, id: i32, _notification: u32) -> bool {
+        if tiles::is_screen(id) {
+            let monitor = self.outputs.get((id - layout::SCREEN_BASE) as usize).map(|m| m.monitor.clone());
+            if let Some(monitor) = monitor.filter(|_| self.monitor_mode == "per-monitor") {
+                self.switch_output(&monitor);
+                self.repaint();
+            }
+            return true;
+        }
+        if (layout::SCREEN_MODE_BASE..layout::SCREEN_MODE_BASE + 3).contains(&id) {
+            self.monitor_mode = ["per-monitor", "duplicate", "span"][(id - layout::SCREEN_MODE_BASE) as usize].into();
+            self.save();
+            if self.running {
+                self.job("monitor-mode", false);
+            }
+            self.repaint();
+            return true;
+        }
+        if id == layout::PHOTO_ENHANCE {
+            self.settings.enhance = !self.settings.enhance;
+            self.set_controls();
+            self.save();
+            if self.running {
+                self.job("live", false);
+            }
+            self.refresh_photo();
+            self.repaint();
+            return true;
+        }
         if (FIT_FILL..=FIT_STRETCH).contains(&id) || id == FIT_CENTER {
             self.fit = match id {
                 FIT_FILL => "fill",
@@ -7718,6 +7750,7 @@ impl App {
             if self.running {
                 self.job("fit", false);
             }
+            self.refresh_photo();
             self.repaint();
             return true;
         }
@@ -9974,6 +10007,8 @@ fn run_job(
                         if *main { 1280 } else { 256 },
                         if *main { 720 } else { 144 },
                     ) {
+                        let help = *main && wants_enhance(&context.settings, &context.fit, &context.path);
+                        let still = if help { imaging::enhanced(still, (1280, 720)) } else { still };
                         result.stills.push((path.clone(), Arc::new(still)));
                     }
                 }
@@ -10005,6 +10040,8 @@ fn run_job(
                 let preview = media_jobs::make_preview(Path::new(&context.path), &image)?;
                 let still_path = text(&preview, "poster", "");
                 if let Ok(still) = imaging::read_still(Path::new(&still_path), 1280, 720) {
+                    let help = wants_enhance(&context.settings, &context.fit, &context.path);
+                    let still = if help { imaging::enhanced(still, (1280, 720)) } else { still };
                     result.stills.push((still_path.clone(), Arc::new(still)));
                 }
                 result.preview = preview;
@@ -10680,6 +10717,9 @@ impl JobContext {
 impl App {
     fn prepare_capture(&mut self, page: i32, tab: i32, size: Option<(i32, i32)>) {
         self.still_capture = true;
+        unsafe {
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(self.window, false);
+        }
         self.refresh_zoom();
         if let Some((w, h)) = size {
             self.size_window_to(None, w, h);
@@ -10735,6 +10775,31 @@ impl App {
         )?;
         Ok(())
     }
+}
+
+/// Test pictures can show more screens than this PC has: `RUTOVA_SCREENS=0,0,1920,1080;1920,0,3000,1920`.
+fn pretend_screens(real: Vec<OutputMapping>) -> Vec<OutputMapping> {
+    let (Ok(list), Some(first)) = (std::env::var("RUTOVA_SCREENS"), real.first()) else {
+        return real;
+    };
+    if list.is_empty() {
+        return real;
+    }
+    list.split(';')
+        .enumerate()
+        .filter_map(|(index, one)| {
+            let sides: Vec<i32> = one.split(',').filter_map(|side| side.parse().ok()).collect();
+            let mut screen = first.clone();
+            if index > 0 {
+                screen.monitor = format!("screen {index}");
+                screen.stable_identity = screen.monitor.clone();
+                screen.primary = false;
+            }
+            let bounds = &mut screen.bounds;
+            [bounds.left, bounds.top, bounds.right, bounds.bottom] = sides.try_into().ok()?;
+            Some(screen)
+        })
+        .collect()
 }
 
 fn runtime_executable() -> Result<PathBuf> {
@@ -10920,6 +10985,7 @@ mod wiring_tests {
             FIT_FIT,
             FIT_STRETCH,
             FIT_CENTER,
+            layout::PHOTO_ENHANCE,
             FPS_CAP_NATIVE,
             FPS_CAP_30,
             FPS_CAP_60,
@@ -11060,12 +11126,12 @@ mod wiring_tests {
         .into_iter()
         .chain((0..WallpaperSources::all.len() as i32).map(|i| WALLPAPER_SOURCE_BASE + i))
         .chain((layout::SEARCH_ON..=layout::SEARCH_CLEAR).filter(|id| ![603, 611, 612].contains(id)))
+        .chain(layout::SCREEN_BASE..layout::SCREEN_BASE + layout::MOST_SCREENS as i32)
+        .chain(layout::SCREEN_MODE_BASE..layout::SCREEN_MODE_BASE + 3)
         .chain([618, 619, 624, 625, 627, 628, 629, 630])
         .collect();
 
         let handled_combos: HashSet<i32> = [
-            OUTPUT_COMBO,
-            MONITOR_MODE_COMBO,
             SORT_COMBO,
             PLAYLIST_COMBO,
             PLAYLIST_INTERVAL,
@@ -11154,7 +11220,7 @@ mod wiring_tests {
 
         for page in 0..layout::PAGE_COUNT {
             for &tab in layout::page_tabs(page) {
-                let scene = layout::layout(1580.0, 900.0, page, tab);
+                let scene = layout::layout(1580.0, 900.0, page, tab, &[[0, 0, 100, 100]; 8]);
                 for placement in scene.controls {
                     let kind = by_id.get(&placement.id).copied().unwrap_or_else(|| {
                         panic!("Placed control {} is not registered in control_specs()", placement.id)

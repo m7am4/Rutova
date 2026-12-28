@@ -227,6 +227,47 @@ pub fn read_still(path: &Path, max_width: u32, max_height: u32) -> Result<Still>
     Ok(read_image_metadata_and_preview(path, max_width, max_height)?.still)
 }
 
+/// The widest and the tallest screen that is on, or everything together for one picture across all.
+pub fn screen_need(across_all: bool) -> (u32, u32) {
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{LPARAM, RECT};
+    use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
+    unsafe extern "system" fn note(_: HMONITOR, _: HDC, area: *mut RECT, list: LPARAM) -> BOOL {
+        unsafe { (*(list.0 as *mut Vec<RECT>)).push(*area) };
+        BOOL(1)
+    }
+    let mut all: Vec<RECT> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(note), LPARAM(&mut all as *mut Vec<RECT> as isize));
+    }
+    let areas: Vec<[i32; 4]> = all.iter().map(|r| [r.left, r.top, r.right, r.bottom]).collect();
+    need_of(&areas, across_all)
+}
+
+fn need_of(areas: &[[i32; 4]], across_all: bool) -> (u32, u32) {
+    let side = |low: usize, high: usize| {
+        let size = if across_all {
+            let first = areas.iter().map(|a| a[low]).min().unwrap_or(0);
+            areas.iter().map(|a| a[high]).max().unwrap_or(0) - first
+        } else {
+            areas.iter().map(|a| a[high] - a[low]).max().unwrap_or(0)
+        };
+        size.max(0) as u32
+    };
+    match (side(0, 2), side(1, 3)) {
+        (0, _) | (_, 0) => (1920, 1080),
+        found => found,
+    }
+}
+
+/// The same picture made larger and clearer when it is smaller than the screen.
+pub fn enhanced(still: Still, screen: (u32, u32)) -> Still {
+    match rutova_core::enhance::enhance(&still.pixels, still.width, still.height, screen) {
+        Some((pixels, width, height)) => Still { pixels, width, height, ..still },
+        None => still,
+    }
+}
+
 pub fn read_image_metadata_and_preview(
     path: &Path,
     max_width: u32,
@@ -401,6 +442,7 @@ pub fn compose_output_poster(
     image: &Path,
     output: &OutputMapping,
     fit: &str,
+    enhance: bool,
     directory: Option<&Path>,
 ) -> Result<PathBuf> {
     let width = output.bounds.right - output.bounds.left;
@@ -413,9 +455,13 @@ pub fn compose_output_poster(
     }
     let facts: FileFacts = crate::fileio::file_facts(image).unwrap_or_default();
     let image_text = image.to_string_lossy().to_string();
-    let id = composed_poster_id(&image_text, facts.size, facts.modified, width, height, fit);
+    let enhance = enhance && fit != "center";
+    let mut id = composed_poster_id(&image_text, facts.size, facts.modified, width, height, fit);
     if id.is_empty() {
         return Err(Error::new("poster composition identity"));
+    }
+    if enhance {
+        id.push('e');
     }
     let target_directory = match directory {
         Some(path) => path.to_path_buf(),
@@ -429,7 +475,25 @@ pub fn compose_output_poster(
     }
     let factory = factory()?;
     let frame = decode_frame(&factory, image)?;
-    let (oriented, source_width, source_height) = orient_frame(&factory, &frame)?;
+    let (mut oriented, mut source_width, mut source_height) = orient_frame(&factory, &frame)?;
+    let screen = (width as u32, height as u32);
+    if enhance && rutova_core::enhance::target_size(source_width, source_height, screen).is_some() {
+        let clear = enhanced(read_still(image, 16384, 16384)?, screen);
+        let bitmap = hr(
+            unsafe {
+                factory.CreateBitmapFromMemory(
+                    clear.width,
+                    clear.height,
+                    &GUID_WICPixelFormat32bppBGRA,
+                    clear.width * 4,
+                    &clear.pixels,
+                )
+            },
+            "poster from enhanced photo",
+        )?;
+        (source_width, source_height) = (clear.width, clear.height);
+        oriented = bitmap.cast().map_err(|_| Error::new("poster enhanced photo"))?;
+    }
     if source_width == 0 || source_height == 0 || source_width > 16384 || source_height > 16384 {
         return Err(Error::new("poster source dimensions"));
     }
@@ -1050,6 +1114,29 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "reads RUTOVA_PHOTO and writes RUTOVA_PHOTO_OUT"]
+    fn enhance_one_photo() {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        }
+        let from = std::env::var("RUTOVA_PHOTO").unwrap();
+        let still = read_still(Path::new(&from), 7680, 4320).unwrap();
+        let started = std::time::Instant::now();
+        let still = enhanced(still, (1920, 1080));
+        println!("{}x{} in {:?}", still.width, still.height, started.elapsed());
+        let out = std::env::var("RUTOVA_PHOTO_OUT").unwrap();
+        save_png_from_bgra(&still.pixels, still.width, still.height, Path::new(&out), still.width, still.height).unwrap();
+    }
+
+    #[test]
+    fn a_photo_is_made_for_the_largest_side_of_any_screen() {
+        let two = [[0, 0, 1920, 1080], [1920, -400, 3000, 1520]];
+        assert_eq!(need_of(&two, false), (1920, 1920));
+        assert_eq!(need_of(&two, true), (3000, 1920));
+        assert_eq!(need_of(&[], false), (1920, 1080));
+    }
+
+    #[test]
     fn compose_output_poster_cache_hit_works_on_valid_png() {
         let _ = unsafe {
             windows::Win32::System::Com::CoInitializeEx(
@@ -1074,10 +1161,10 @@ mod tests {
             refresh_denominator: 1,
             ..Default::default()
         };
-        let p1 = compose_output_poster(&src, &mapping, "fill", Some(&dir)).unwrap();
+        let p1 = compose_output_poster(&src, &mapping, "fill", true, Some(&dir)).unwrap();
         let m1 = std::fs::metadata(&p1).unwrap().modified().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(25));
-        let p2 = compose_output_poster(&src, &mapping, "fill", Some(&dir)).unwrap();
+        let p2 = compose_output_poster(&src, &mapping, "fill", true, Some(&dir)).unwrap();
         let m2 = std::fs::metadata(&p2).unwrap().modified().unwrap();
         assert_eq!(p1, p2);
         assert_eq!(m1, m2, "second call must hit cache instead of rewriting PNG");

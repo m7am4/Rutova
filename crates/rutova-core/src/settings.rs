@@ -371,6 +371,8 @@ impl Default for AudioSettings {
 pub struct PlaybackSettings {
     pub rate_milli: i32,
     pub fps_cap: u32,
+    /// Makes photos smaller than the screen larger and clearer:
+    pub enhance: bool,
     pub visual: VisualSettings,
     pub behavior: BehaviorSettings,
     pub audio: AudioSettings,
@@ -381,6 +383,7 @@ impl Default for PlaybackSettings {
         Self {
             rate_milli: 1000,
             fps_cap: 0,
+            enhance: true,
             visual: VisualSettings::default(),
             behavior: BehaviorSettings::default(),
             audio: AudioSettings::default(),
@@ -460,12 +463,18 @@ impl PlaybackSettings {
             .set("visual", visual)
             .set("behavior", behavior)
             .set("audio", audio);
+        if !self.enhance {
+            value.set("enhance", false);
+        }
         value
     }
 
     pub fn parse(value: &Json) -> Result<Self> {
-        keys(value, &["speed", "fps_cap", "visual", "behavior", "audio"])?;
+        keys(value, &["speed", "fps_cap", "enhance", "visual", "behavior", "audio"])?;
         let mut settings = PlaybackSettings::default();
+        if let Some(enhance) = value.get("enhance") {
+            settings.enhance = enhance.as_bool().ok_or_else(|| crate::Error::new("invalid enhance"))?;
+        }
         if let Some(speed) = value.get("speed") {
             let speed = speed
                 .as_f64()
@@ -706,4 +715,18 @@ pub fn performance_preset(name: &str) -> Result<PlaybackSettings> {
         _ => return Err(crate::Error::new("Unknown performance preset")),
     }
     Ok(settings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_photo_enhancer_is_on_until_turned_off() {
+        let mut settings = PlaybackSettings::default();
+        assert!(settings.enhance && settings.json().get("enhance").is_none());
+        settings.enhance = false;
+        assert!(!PlaybackSettings::parse(&settings.json()).unwrap().enhance);
+        assert!(PlaybackSettings::parse(&Json::object()).unwrap().enhance);
+    }
 }

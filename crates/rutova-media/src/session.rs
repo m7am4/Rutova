@@ -418,6 +418,30 @@ impl Drop for Reader {
     }
 }
 
+// ---- Photos ----
+
+type Photo = (Arc<Vec<u8>>, u32, u32);
+
+/// A photo in its own size in the middle stays as it is.
+pub fn photo_is_enhanced(asset: &Config) -> bool {
+    asset.settings.enhance && asset.fit != "center"
+}
+
+fn ready_photo(asset: &Config, pixels: Arc<Vec<u8>>, width: u32, height: u32) -> Photo {
+    if photo_is_enhanced(asset) {
+        let screen = rutova_win::imaging::screen_need(asset.monitor_mode == "span");
+        if let Some((pixels, width, height)) = rutova_core::enhance::enhance(&pixels, width, height, screen) {
+            return (Arc::new(pixels), width, height);
+        }
+    }
+    (pixels, width, height)
+}
+
+fn read_photo(asset: &Config) -> Result<Photo> {
+    let still = rutova_win::imaging::read_still(std::path::Path::new(&asset.path), 7680, 4320)?;
+    Ok(ready_photo(asset, Arc::new(still.pixels), still.width, still.height))
+}
+
 enum DomainMedia {
     Video,
     Gif {
@@ -1995,6 +2019,7 @@ impl MediaOwner {
                 && !domain.closed
                 && domain.assignment.kind == asset.kind
                 && domain.assignment.path == asset.path
+                && (asset.kind != "image" || photo_is_enhanced(&domain.assignment) == photo_is_enhanced(&asset))
                 && domain.assignment.settings.rate_milli == asset.settings.rate_milli
                 && domain.assignment.settings.behavior == asset.settings.behavior
                 && domain.effective_rate == rate
@@ -2227,15 +2252,8 @@ impl MediaOwner {
                     pixels,
                     width,
                     height,
-                }) => (pixels, width, height),
-                _ => {
-                    let still = rutova_win::imaging::read_still(
-                        std::path::Path::new(&asset.path),
-                        7680,
-                        4320,
-                    )?;
-                    (Arc::new(still.pixels), still.width, still.height)
-                }
+                }) => ready_photo(asset, pixels, width, height),
+                _ => read_photo(asset)?,
             };
             producer.media = DomainMedia::Image {
                 pixels: Some(pixels),
@@ -2704,16 +2722,8 @@ impl MediaOwner {
                         ..
                     } => pixels
                         .clone()
-                        .or_else(|| {
-                            rutova_win::imaging::read_still(
-                                std::path::Path::new(&domain.assignment.path),
-                                7680,
-                                4320,
-                            )
-                            .ok()
-                            .map(|still| Arc::new(still.pixels))
-                        })
-                        .map(|buf| (buf, width, height)),
+                        .map(|buf| (buf, width, height))
+                        .or_else(|| read_photo(&domain.assignment).ok()),
                     _ => None,
                 }
             };
@@ -4907,17 +4917,11 @@ impl MediaOwner {
                                 sent,
                             } => {
                                 if !*sent {
-                                    let buf = match pixels.clone() {
-                                        Some(existing) => Some(existing),
-                                        None => rutova_win::imaging::read_still(
-                                            std::path::Path::new(&domain.assignment.path),
-                                            7680,
-                                            4320,
-                                        )
-                                        .ok()
-                                        .map(|still| Arc::new(still.pixels)),
+                                    let photo = match pixels.clone() {
+                                        Some(existing) => Some((existing, *width, *height)),
+                                        None => read_photo(&domain.assignment).ok(),
                                     };
-                                    if let Some(buf) = buf {
+                                    if let Some((buf, photo_width, photo_height)) = photo {
                                         *sent = true;
                                         domain.producer.eos = true;
                                         let fanout_ok = domain
@@ -4933,8 +4937,8 @@ impl MediaOwner {
                                                     token,
                                                     SamplePayload::Bgra {
                                                         pixels: buf,
-                                                        width: *width,
-                                                        height: *height,
+                                                        width: photo_width,
+                                                        height: photo_height,
                                                     },
                                                     0,
                                                     10_000_000,
@@ -5277,4 +5281,89 @@ fn process_sample(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod photo_tests {
+    use super::*;
+    use rutova_core::coverage::Certificate;
+
+    fn photo(name: &str, w: u32, h: u32) -> String {
+        let path = std::env::temp_dir().join(format!("rutova-photo-{}-{name}.png", std::process::id()));
+        let pixels: Vec<u8> = (0..w * h).flat_map(|i| [(i % w) as u8, (i / w) as u8, 90, 255]).collect();
+        rutova_win::imaging::save_png_from_bgra(&pixels, w, h, &path, w, h).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    fn wallpaper(path: &str, fit: &str, enhance: bool) -> Config {
+        let mut asset = Config { active: true, kind: "image".into(), path: path.into(), fit: fit.into(), ..Default::default() };
+        asset.settings.enhance = enhance;
+        asset
+    }
+
+    #[test]
+    fn small_photos_are_read_larger_only_when_asked() {
+        let _apartment = MediaApartment::new();
+        let small = photo("read", 320, 180);
+        let (pixels, w, h) = read_photo(&wallpaper(&small, "fill", true)).unwrap();
+        assert!(w > 320 && h > 180 && pixels.len() == (w * h * 4) as usize);
+        for (fit, enhance) in [("fill", false), ("center", true)] {
+            let (_, w, h) = read_photo(&wallpaper(&small, fit, enhance)).unwrap();
+            assert_eq!((w, h), (320, 180));
+        }
+        let _ = std::fs::remove_file(small);
+    }
+
+    #[test]
+    #[ignore = "plays a photo in a window that is never shown"]
+    fn live_enhancer_switch() {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+        let _apartment = MediaApartment::new();
+        let small = photo("live", 960, 540);
+        let window = unsafe {
+            CreateWindowExW(Default::default(), windows::core::w!("STATIC"), None, WS_POPUP, 0, 0, 800, 450, None, None, None, None)
+        }
+        .unwrap();
+        let identity = OutputIdentity { id: 1, incarnation: 1 };
+        let generations = Generations { graphics: 1, media: 1, host: 1, ..Default::default() };
+        let output = Arc::new(OutputRecord::new(identity, generations, 0, Certificate::default()));
+        let first = wallpaper(&small, "fill", true);
+        let binding = Binding {
+            window,
+            output,
+            fit: "fill".into(),
+            expected_adapter: 0,
+            assignment: first.clone(),
+            effective_rate: 1000,
+        };
+        let mut session = VideoSession::new(window, first, vec![binding]).unwrap();
+        let width = |session: &VideoSession| {
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            assert_eq!(session.error(), "");
+            let shot = session.snapshot(true);
+            shot.get("format").and_then(|format| format.num_field("width"))
+        };
+        let screen = f64::from(rutova_win::imaging::screen_need(false).0);
+        assert_eq!(width(&session), Some(screen));
+        for (enhance, expected) in [(false, 960.0), (true, screen)] {
+            let started = std::time::Instant::now();
+            session
+                .swap_media(vec![MediaSwapRequest {
+                    output: identity,
+                    assignment: wallpaper(&small, "fill", enhance),
+                    fit: "fill".into(),
+                    effective_rate: 1000,
+                    transition_ms: 0,
+                    preloaded: None,
+                }])
+                .unwrap();
+            println!("swap to {enhance} took {:?}", started.elapsed());
+            assert_eq!(width(&session), Some(expected));
+        }
+        session.stop();
+        unsafe {
+            let _ = DestroyWindow(window);
+        }
+        let _ = std::fs::remove_file(small);
+    }
 }

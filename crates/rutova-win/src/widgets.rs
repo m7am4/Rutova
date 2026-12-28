@@ -1,6 +1,6 @@
 //! Desktop layered-window manager (`DesktopWidgetsController`) hosting all 31 native widgets:
 
-use crate::dpi::dpi_for_window;
+use crate::dpi::{dpi_for_monitor, dpi_for_window};
 use crate::imaging::save_png_from_bgra;
 use crate::shell_icons::{shell_open, IconCache};
 use crate::strings::to_wide;
@@ -343,9 +343,28 @@ impl DesktopWidgetsController {
             .collect();
 
         let own_pid = unsafe { GetCurrentProcessId() };
-        let mon = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+        let place = place_scale();
         let any_spotlight_active = self.windows.values().any(|w| w.spotlight_active);
-        let is_fs = !any_spotlight_active && monitor_has_fullscreen(HWND::default(), mon, own_pid);
+        let mut screens: Vec<(isize, bool)> = Vec::new();
+        let mut under_fullscreen: HashSet<String> = HashSet::new();
+        let mut shown = 0;
+        for one in settings.widgets.iter().filter(|w| w.enabled) {
+            let (x, y) = self.pending_positions.get(&one.uid).copied().unwrap_or((one.x, one.y));
+            let at = POINT { x: to_px(x, place) + 16, y: to_px(y, place) + 16 };
+            let mon = unsafe { MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST) };
+            let known = screens.iter().find(|(id, _)| *id == mon.0 as isize).map(|found| found.1);
+            let full = known.unwrap_or_else(|| {
+                let full = monitor_has_fullscreen(HWND::default(), mon, own_pid);
+                screens.push((mon.0 as isize, full));
+                full
+            });
+            if full && !any_spotlight_active {
+                under_fullscreen.insert(one.uid.clone());
+            } else {
+                shown += 1;
+            }
+        }
+        let is_fs = shown == 0 && !under_fullscreen.is_empty();
         if is_fs {
             for win in self.windows.values_mut() {
                 if win.visible && !win.hwnd.0.is_null() {
@@ -531,6 +550,15 @@ impl DesktopWidgetsController {
             let Some(win) = self.windows.get_mut(&eff_inst.uid) else {
                 continue;
             };
+            if under_fullscreen.contains(&eff_inst.uid) {
+                if win.visible {
+                    unsafe {
+                        let _ = ShowWindow(win.hwnd, SW_HIDE);
+                    }
+                    win.visible = false;
+                }
+                continue;
+            }
 
             if !win.payload.is_null() {
                 unsafe {
@@ -678,8 +706,8 @@ impl DesktopWidgetsController {
                 (rc.left, rc.top)
             } else {
                 (
-                    (eff_x as f32 * dpi_scale).round() as i32,
-                    (eff_y as f32 * dpi_scale).round() as i32,
+                    to_px(eff_x, place),
+                    to_px(eff_y, place),
                 )
             };
             let clamped = clamp_to_monitor_work_area(x_px, y_px, w_px, h_px);
@@ -1082,9 +1110,9 @@ impl DesktopWidgetsController {
         if was_dragging {
             let mut rc = RECT::default();
             if unsafe { GetWindowRect(hwnd, &mut rc) }.is_ok() {
-                let dpi_scale = dpi_for_window(hwnd).max(96) as f32 / 96.0;
-                let nx = (rc.left as f32 / dpi_scale).round() as i32;
-                let ny = (rc.top as f32 / dpi_scale).round() as i32;
+                let place = place_scale();
+                let nx = (rc.left as f32 / place).round() as i32;
+                let ny = (rc.top as f32 / place).round() as i32;
                 self.pending_positions.insert(uid.to_string(), (nx, ny));
             }
             return;
@@ -2111,6 +2139,18 @@ fn run_quick_icon(icon: QuickIcon) {
         QuickIcon::Bin => open("shell:RecycleBinFolder"),
         QuickIcon::Settings => open("ms-settings:"),
     }
+}
+
+// ---- Places ----
+
+/// Places are kept in the main screen's zoom, so a widget comes back on its own screen.
+fn place_scale() -> f32 {
+    let main = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+    dpi_for_monitor(main).unwrap_or(96).max(96) as f32 / 96.0
+}
+
+fn to_px(place: i32, scale: f32) -> i32 {
+    (place as f32 * scale).round() as i32
 }
 
 fn clamp_to_monitor_work_area(x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {

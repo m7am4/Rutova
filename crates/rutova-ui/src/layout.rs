@@ -230,8 +230,38 @@ impl Page {
 const TOOL_H: f32 = 38.0;
 const CHOICE_H: f32 = 84.0;
 
+// ---- Screens ----
+
+pub const SCREEN_BASE: i32 = 700;
+pub const MOST_SCREENS: usize = 8;
+pub const SCREEN_MODE_BASE: i32 = 277;
+pub const PHOTO_ENHANCE: i32 = 270;
+const SCREENS_H: f32 = 108.0;
+
+/// The screens as small pictures, placed like they stand on the desk.
+pub fn screen_places(area: Rect, screens: &[[i32; 4]]) -> Vec<Rect> {
+    let edge = |at: usize| screens.iter().map(move |s| s[at] as f32);
+    let (left, top) = (edge(0).fold(f32::MAX, f32::min), edge(1).fold(f32::MAX, f32::min));
+    let (right, bottom) = (edge(2).fold(f32::MIN, f32::max), edge(3).fold(f32::MIN, f32::max));
+    let (w, h) = ((right - left).max(1.0), (bottom - top).max(1.0));
+    let scale = (area.w / w).min(area.h / h);
+    let (x, y) = (area.x + (area.w - w * scale) / 2.0, area.y + (area.h - h * scale) / 2.0);
+    screens
+        .iter()
+        .map(|s| {
+            let place = |at: usize| s[at] as f32;
+            Rect::new(
+                x + (place(0) - left) * scale + 2.0,
+                y + (place(1) - top) * scale + 2.0,
+                ((place(2) - place(0)) * scale - 4.0).max(4.0),
+                ((place(3) - place(1)) * scale - 4.0).max(4.0),
+            )
+        })
+        .collect()
+}
+
 /// The wallpaper library and the playback bar belong to these pages only.
-pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
+pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32, screens: &[[i32; 4]]) -> Scene {
     use Pane::Shell;
 
     let order = [
@@ -333,7 +363,7 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
             let title_floor = if adjusting {
                 p.put(ADJUST_BUTTON, Shell, inner.x, foot_y, 116.0, FOOT_H);
                 p.put(101, Shell, inner.x + 124.0, foot_y, inner.w - 124.0, FOOT_H);
-                adjust(&mut p, rw, inspector_tab);
+                adjust(&mut p, rw, inspector_tab, screens);
                 on_stage.bottom() + 6.0
             } else {
                 let strip = Rect::new(on_stage.x, on_stage.bottom() - 114.0, on_stage.w, 118.0);
@@ -411,7 +441,7 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
 }
 
 /// The Adjust column of the Wallpaper page; each tab holds a single topic.
-fn adjust(p: &mut Page, w: f32, tab: i32) {
+fn adjust(p: &mut Page, w: f32, tab: i32, screens: &[[i32; 4]]) {
     let pane = Pane::Right;
     let tabs = [0, 1, 2, 3].map(|index| INSPECTOR_TAB_BASE + index);
     p.tabs(&tabs, pane, 0.0, 0.0, w, TABS_H);
@@ -428,8 +458,8 @@ fn adjust(p: &mut Page, w: f32, tab: i32) {
             for index in 0..5 {
                 p.slider((225 + index, 130 + index), pane, 0.0, FIRST + index as f32 * 54.0, w, 46.0);
             }
-            p.put(135, pane, 0.0, FIRST + 270.0, w, 44.0);
-            FIRST + 314.0
+            p.row(&[PHOTO_ENHANCE, 135], pane, 0.0, FIRST + 270.0, w, 70.0);
+            FIRST + 340.0
         }
         INSPECTOR_TAB_SOUND => {
             p.slider((262, 261), pane, 0.0, FIRST, w, 50.0);
@@ -437,16 +467,25 @@ fn adjust(p: &mut Page, w: f32, tab: i32) {
             FIRST + 158.0
         }
         _ => {
-            p.put(104, pane, 0.0, FIRST, w, 60.0);
-            p.put(255, pane, 0.0, FIRST + 68.0, w, 60.0);
-            p.row(&[245, 246, 247, 254], pane, 0.0, FIRST + 136.0, w, 74.0);
-            p.card(pane, 0.0, FIRST + 218.0, w, 94.0);
-            let line = Rect::new(PAD, FIRST + 227.0, w - 2.0 * PAD, 20.0);
+            p.card(pane, 0.0, FIRST, w, SCREENS_H);
+            let area = Rect::new(8.0, FIRST + 8.0, w - 16.0, SCREENS_H - 16.0);
+            for (index, place) in screen_places(area, screens).into_iter().take(MOST_SCREENS).enumerate() {
+                p.put(SCREEN_BASE + index as i32, pane, place.x, place.y, place.w, place.h);
+            }
+            let mut y = FIRST + SCREENS_H + GAP;
+            if screens.len() > 1 {
+                p.row(&[0, 1, 2].map(|index| SCREEN_MODE_BASE + index), pane, 0.0, y, w, 74.0);
+                y += 74.0 + GAP;
+            }
+            p.row(&[245, 246, 247, 254], pane, 0.0, y, w, 74.0);
+            y += 74.0 + GAP;
+            p.card(pane, 0.0, y, w, 94.0);
+            let line = Rect::new(PAD, y + 9.0, w - 2.0 * PAD, 20.0);
             p.say(pane, line, "Get more wallpapers", CaptionStyle::Title);
             let ids: Vec<i32> =
                 (0..WallpaperSources::all.len() as i32).map(|index| WALLPAPER_SOURCE_BASE + index).collect();
-            p.row(&ids, pane, 8.0, FIRST + 254.0, w - 16.0, 50.0);
-            FIRST + 312.0
+            p.row(&ids, pane, 8.0, y + 36.0, w - 16.0, 50.0);
+            y + 94.0
         }
     };
 }
@@ -730,7 +769,7 @@ mod tests {
         for (width, height) in [(MIN_W, MIN_H), (1100.0, 660.0), (1580.0, 900.0), (1920.0, 1080.0)] {
             for page in 0..super::PAGE_COUNT {
                 for &tab in page_tabs(page) {
-                    let scene = layout(width, height, page, tab);
+                    let scene = layout(width, height, page, tab, &[[0, 0, 1920, 1080], [1920, 0, 3000, 1920]]);
                     let fits = |r: super::Rect| {
                         r.x >= 0.0 && r.y >= 0.0 && r.right() <= width + 0.01 && r.bottom() <= height
                     };
@@ -801,9 +840,31 @@ mod tests {
     }
 
     #[test]
+    fn screens_stand_like_on_the_desk_and_never_overlap() {
+        let area = super::Rect::new(8.0, 62.0, 344.0, 92.0);
+        for screens in [
+            vec![[0, 0, 1920, 1080]],
+            vec![[0, 0, 1920, 1080], [1920, -400, 3000, 1520]],
+            vec![[-2560, 0, 0, 1440], [0, 0, 1920, 1080], [0, -1080, 1920, 0]],
+        ] {
+            let places = super::screen_places(area, &screens);
+            assert_eq!(places.len(), screens.len());
+            for (i, a) in places.iter().enumerate() {
+                assert!(a.x >= area.x && a.y >= area.y && a.right() <= area.right() && a.bottom() <= area.bottom());
+                for b in &places[i + 1..] {
+                    let apart = a.right() <= b.x || b.right() <= a.x || a.bottom() <= b.y || b.bottom() <= a.y;
+                    assert!(apart, "{a:?} {b:?}");
+                }
+            }
+        }
+        let two = super::screen_places(area, &[[1920, 0, 3840, 1080], [0, 0, 1920, 1080]]);
+        assert!(two[1].x < two[0].x);
+    }
+
+    #[test]
     fn widgets_fit_the_window_rutova_opens_with() {
         for &tab in page_tabs(PAGE_WIDGETS) {
-            let scene = layout(1160.0, 620.0, PAGE_WIDGETS, tab);
+            let scene = layout(1160.0, 620.0, PAGE_WIDGETS, tab, &[]);
             assert!(scene.right_height <= scene.right.h + 0.01, "tab {tab}");
             assert!(scene.center_height <= scene.center.h + 0.01, "tab {tab}");
         }
@@ -814,7 +875,7 @@ mod tests {
         for (width, height) in [(1100.0, 660.0), (1580.0, 900.0), (1920.0, 1080.0)] {
             for page in 0..super::PAGE_COUNT {
                 for &tab in page_tabs(page) {
-                    let scene = layout(width, height, page, tab);
+                    let scene = layout(width, height, page, tab, &[[0, 0, 1920, 1080], [1920, 0, 3000, 1920]]);
                     assert!(
                         scene.center_height <= scene.center.h + 0.01,
                         "{width}x{height} page {page} tab {tab} overflows center: {} > {}",
@@ -837,7 +898,7 @@ mod tests {
         for (width, height) in [(1040.0, 620.0), (1160.0, 700.0), (1920.0, 1040.0)] {
             for page in 0..super::PAGE_COUNT {
                 for &tab in page_tabs(page) {
-                    let scene = layout(width, height, page, tab);
+                    let scene = layout(width, height, page, tab, &[[0, 0, 1920, 1080], [1920, 0, 3000, 1920]]);
                     let button = scene.controls.iter().find(|place| place.id == super::UPDATE_BUTTON).unwrap().rect;
                     assert!(button.x < 20.0 && button.bottom() <= height && button.y >= scene.footer_y, "{width} {page}");
                     for place in scene.controls.iter().filter(|place| (180..180 + super::PAGE_COUNT).contains(&place.id)) {
@@ -853,7 +914,7 @@ mod tests {
         let placed = |page| -> Vec<i32> {
             page_tabs(page)
                 .iter()
-                .flat_map(|&tab| layout(1160.0, 620.0, page, tab).controls)
+                .flat_map(|&tab| layout(1160.0, 620.0, page, tab, &[]).controls)
                 .map(|control| control.id)
                 .collect()
         };
