@@ -10,8 +10,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 use windows::core::{w, IUnknown, Interface, GUID, HRESULT, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::Graphics::Gdi::{GetSysColor, COLOR_BACKGROUND};
+use windows::core::BOOL;
+use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetSysColor, COLOR_BACKGROUND, HDC, HMONITOR,
+};
 use windows::Win32::Globalization::{GetDateFormatEx, GetLocaleInfoEx, GetTimeFormatEx, DATE_SHORTDATE, LOCALE_ITIME, TIME_NOSECONDS};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, CLSCTX_INPROC_SERVER,
@@ -23,7 +26,8 @@ use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_R
 use windows::Win32::UI::Accessibility::{CUIAutomation8, IUIAutomation, TreeScope_Descendants};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{
-    BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, SHGetKnownFolderItem, KF_FLAG_DEFAULT,
+    BHID_EnumItems, DesktopWallpaper, FOLDERID_AppsFolder, IDesktopWallpaper, IEnumShellItems, IShellItem,
+    SHGetKnownFolderItem, DWPOS_SPAN, KF_FLAG_DEFAULT,
     SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -101,8 +105,100 @@ pub fn seconds_to_next_minute() -> u16 {
     60 - unsafe { GetLocalTime() }.wSecond.min(59)
 }
 
-/// The picture Windows itself shows on the desktop.
-pub fn windows_wallpaper() -> Option<PathBuf> {
+/// Left, top, right and bottom of every screen that is on.
+fn screens() -> Vec<[i32; 4]> {
+    unsafe extern "system" fn note(_: HMONITOR, _: HDC, area: *mut RECT, list: LPARAM) -> BOOL {
+        let r = unsafe { *area };
+        unsafe { (*(list.0 as *mut Vec<[i32; 4]>)).push([r.left, r.top, r.right, r.bottom]) };
+        BOOL(1)
+    }
+    let mut all: Vec<[i32; 4]> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(note), LPARAM(&mut all as *mut Vec<[i32; 4]> as isize));
+    }
+    all
+}
+
+/// The part of one picture laid over all screens that the main screen shows: x, y, width, height.
+fn main_part(picture: (u32, u32), screens: &[[i32; 4]]) -> Option<[u32; 4]> {
+    let main = screens.iter().find(|one| one[0] == 0 && one[1] == 0)?;
+    let left = screens.iter().map(|one| one[0]).min()?;
+    let top = screens.iter().map(|one| one[1]).min()?;
+    let wide = (screens.iter().map(|one| one[2]).max()? - left) as f32;
+    let tall = (screens.iter().map(|one| one[3]).max()? - top) as f32;
+    let (w, h) = (picture.0 as f32, picture.1 as f32);
+    if wide < 1.0 || tall < 1.0 || w < 1.0 || h < 1.0 {
+        return None;
+    }
+    let scale = (wide / w).max(tall / h);
+    let x = ((w - wide / scale) / 2.0 + (main[0] - left) as f32 / scale).round().clamp(0.0, w - 1.0) as u32;
+    let y = ((h - tall / scale) / 2.0 + (main[1] - top) as f32 / scale).round().clamp(0.0, h - 1.0) as u32;
+    let part_w = (((main[2] - main[0]) as f32 / scale).round() as u32).clamp(1, picture.0 - x);
+    let part_h = (((main[3] - main[1]) as f32 / scale).round() as u32).clamp(1, picture.1 - y);
+    Some([x, y, part_w, part_h])
+}
+
+fn cut(still: &Still, [x, y, w, h]: [u32; 4]) -> Still {
+    let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+    for row in y..y + h {
+        let from = ((row * still.width + x) * 4) as usize;
+        pixels.extend_from_slice(&still.pixels[from..from + (w * 4) as usize]);
+    }
+    Still::new(w, h, pixels)
+}
+
+/// A wallpaper as the main screen shows it. `over_all` means one picture lies over all screens.
+pub fn on_main_screen(path: &Path, over_all: bool, most: (u32, u32)) -> Option<Still> {
+    let screens = screens();
+    if !over_all || screens.len() < 2 {
+        return crate::imaging::read_still(path, most.0, most.1).ok();
+    }
+    let whole = crate::imaging::read_still(path, most.0 * 3, most.1 * 3).ok()?;
+    match main_part((whole.width, whole.height), &screens) {
+        Some(part) => Some(cut(&whole, part)),
+        None => Some(whole),
+    }
+}
+
+/// The picture Windows shows on the main screen, and whether it lies over all screens.
+pub fn windows_wallpaper() -> Option<(PathBuf, bool)> {
+    if screens().len() < 2 {
+        return known_wallpaper().map(|path| (path, false));
+    }
+    match main_wallpaper() {
+        Some((Some(path), over_all)) if path.is_file() => Some((path, over_all)),
+        Some((None, _)) => None,
+        // Windows keeps one picture with what all screens show.
+        _ => known_wallpaper().map(|path| (path, true)),
+    }
+}
+
+/// Outer `None`: Windows did not say. Inner `None`: the main screen has a plain colour.
+fn main_wallpaper() -> Option<(Option<PathBuf>, bool)> {
+    let take = |text: PWSTR| {
+        let said = unsafe { text.to_string() }.unwrap_or_default();
+        unsafe { CoTaskMemFree(Some(text.0 as *const c_void)) };
+        said
+    };
+    unsafe {
+        let api: IDesktopWallpaper = CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL).ok()?;
+        let over_all = api.GetPosition().is_ok_and(|how| how == DWPOS_SPAN);
+        for index in 0..api.GetMonitorDevicePathCount().ok()? {
+            let Ok(id) = api.GetMonitorDevicePathAt(index) else { continue };
+            let area = api.GetMonitorRECT(PCWSTR(id.0));
+            let main = area.is_ok_and(|r| r.left == 0 && r.top == 0 && r.right > 0);
+            let picture = if main { api.GetWallpaper(PCWSTR(id.0)).ok() } else { None };
+            CoTaskMemFree(Some(id.0 as *const c_void));
+            if main {
+                let path = take(picture?);
+                return Some(((!path.is_empty()).then(|| PathBuf::from(path)), over_all));
+            }
+        }
+    }
+    None
+}
+
+fn known_wallpaper() -> Option<PathBuf> {
     let mut path = [0u16; 1024];
     unsafe {
         SystemParametersInfoW(
@@ -509,6 +605,21 @@ mod tests {
         assert_eq!([fit("10"), fit("6"), fit("2"), fit("22"), fit("")], ["fill", "fit", "stretch", "fill", "fill"]);
         assert!(!full_path("%APPDATA%\\a.lnk").contains('%'));
         assert_eq!(full_path("C:\\100%\\a.lnk"), "C:\\100%\\a.lnk");
+    }
+
+    #[test]
+    fn two_screens_do_not_share_one_preview() {
+        let side_by_side = [[0, 0, 1920, 1080], [1920, 0, 3840, 1080]];
+        assert_eq!(main_part((3840, 1080), &side_by_side), Some([0, 0, 1920, 1080]));
+        let main_on_the_right = [[-1920, 0, 0, 1080], [0, 0, 1920, 1080]];
+        assert_eq!(main_part((1920, 540), &main_on_the_right), Some([960, 0, 960, 540]));
+        // A picture taller than the screens together loses the same above and below.
+        assert_eq!(main_part((3840, 2160), &side_by_side), Some([0, 540, 1920, 1080]));
+        assert_eq!(main_part((100, 100), &[]), None);
+
+        let two = Still::new(2, 1, vec![1, 1, 1, 255, 9, 9, 9, 255]);
+        let right = cut(&two, [1, 0, 1, 1]);
+        assert_eq!((right.width, right.height, right.pixels), (1, 1, vec![9, 9, 9, 255]));
     }
 
     #[test]

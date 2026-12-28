@@ -2414,8 +2414,81 @@ fn cover_bytes(
     Some(bytes)
 }
 
+/// What a pressed button should lead to. The card shows it at once, the player follows.
+#[derive(Default)]
+struct Wished {
+    playing: Option<bool>,
+    shuffle: Option<bool>,
+    repeat: Option<RepeatMode>,
+    until: Option<Instant>,
+}
+
+const WISH_LASTS: Duration = Duration::from_millis(1500);
+
+impl Wished {
+    fn press(&mut self, action: MediaAction, info: &mut MediaSessionInfo, now: Instant) {
+        if !info.active {
+            return;
+        }
+        match action {
+            MediaAction::PlayPause => {
+                info.playing = !info.playing;
+                self.playing = Some(info.playing);
+            }
+            MediaAction::Shuffle => {
+                info.shuffle = info.shuffle.map(|on| !on);
+                self.shuffle = info.shuffle;
+            }
+            MediaAction::Repeat => {
+                info.repeat = info.repeat.map(RepeatMode::next);
+                self.repeat = info.repeat;
+            }
+            MediaAction::Next | MediaAction::Prev => return,
+        }
+        self.until = Some(now + WISH_LASTS);
+    }
+
+    /// Keeps the wish until the player reports it, or until it has had time enough.
+    fn hold(&mut self, info: &mut MediaSessionInfo, now: Instant) {
+        if !info.active || self.until.is_none_or(|until| now >= until) {
+            *self = Self::default();
+            return;
+        }
+        self.playing = self.playing.filter(|wish| *wish != info.playing);
+        self.shuffle = self.shuffle.filter(|wish| info.shuffle.is_some_and(|is| is != *wish));
+        self.repeat = self.repeat.filter(|wish| info.repeat.is_some_and(|is| is != *wish));
+        info.playing = self.playing.unwrap_or(info.playing);
+        info.shuffle = self.shuffle.or(info.shuffle);
+        info.repeat = self.repeat.or(info.repeat);
+        if !self.waits() {
+            self.until = None;
+        }
+    }
+
+    fn waits(&self) -> bool {
+        self.playing.is_some() || self.shuffle.is_some() || self.repeat.is_some()
+    }
+}
+
+/// The window that draws the widgets, and the message that wakes it.
+#[derive(Clone, Copy, Default)]
+struct Drawer {
+    window: isize,
+    message: u32,
+}
+
+impl Drawer {
+    fn wake(self) {
+        if self.window != 0 && self.message != 0 {
+            let _ = unsafe { PostMessageW(Some(HWND(self.window as *mut _)), self.message, WPARAM(0), LPARAM(0)) };
+        }
+    }
+}
+
 #[derive(Default)]
 struct MediaShared {
+    wished: Wished,
+    drawer: Drawer,
     enabled: bool,
     want_cover: bool,
     info: MediaSessionInfo,
@@ -2493,9 +2566,16 @@ impl MediaSessionWorker {
         self.shared.0.lock().unwrap().cover.clone()
     }
 
+    pub fn set_notify_target(&self, window: isize, message: u32) {
+        self.shared.0.lock().unwrap().drawer = Drawer { window, message };
+    }
+
     pub fn send_action(&self, action: MediaAction) {
         let mut s = self.shared.0.lock().unwrap();
+        let s = &mut *s;
+        s.wished.press(action, &mut s.info, Instant::now());
         s.pending.push_back(action);
+        self.gen.fetch_add(1, Ordering::Release);
         self.shared.1.notify_one();
     }
 
@@ -2611,6 +2691,7 @@ impl Drop for Listening {
 const MEDIA_TICK: Duration = Duration::from_millis(900);
 const MEDIA_ASK_ANYWAY: Duration = Duration::from_secs(30);
 const MEDIA_LEAST_GAP: Duration = Duration::from_millis(250);
+const MEDIA_GAP_AFTER_PRESS: Duration = Duration::from_millis(40);
 const VIDEO_LOOK: Duration = Duration::from_secs(3);
 
 fn media_session_loop(shared: Shared, gen: Arc<AtomicU64>) {
@@ -2618,6 +2699,7 @@ fn media_session_loop(shared: Shared, gen: Arc<AtomicU64>) {
     let mut listening: Option<Listening> = None;
     let mut asked_at: Option<Instant> = None;
     let mut looked_at = Instant::now();
+    let mut pressed_at: Option<Instant> = None;
     let mut part = (0i64, 0i64, 0i64);
     let mut cover_song = (String::new(), String::new());
     let mut cover_file: Vec<u8> = Vec::new();
@@ -2627,7 +2709,7 @@ fn media_session_loop(shared: Shared, gen: Arc<AtomicU64>) {
     let mut video: Option<std::sync::mpsc::Receiver<Arc<Still>>> = None;
 
     loop {
-        let (enabled, want_cover, action, news) = {
+        let (enabled, want_cover, action, news, waiting) = {
             let mut s = shared.0.lock().unwrap();
             if s.stop {
                 return;
@@ -2639,15 +2721,17 @@ fn media_session_loop(shared: Shared, gen: Arc<AtomicU64>) {
                     return;
                 }
             }
-            let gap = asked_at.map_or(MEDIA_LEAST_GAP, |at| at.elapsed());
-            if s.news.any && s.pending.is_empty() && gap < MEDIA_LEAST_GAP {
-                s = shared.1.wait_timeout(s, MEDIA_LEAST_GAP - gap).unwrap().0;
+            let just_pressed = pressed_at.is_some_and(|at| at.elapsed() < Duration::from_secs(2));
+            let least = if just_pressed { MEDIA_GAP_AFTER_PRESS } else { MEDIA_LEAST_GAP };
+            let gap = asked_at.map_or(least, |at| at.elapsed());
+            if s.news.any && s.pending.is_empty() && gap < least {
+                s = shared.1.wait_timeout(s, least - gap).unwrap().0;
                 if s.stop {
                     return;
                 }
             }
             let act = s.pending.pop_front();
-            (s.enabled, s.want_cover, act, std::mem::take(&mut s.news))
+            (s.enabled, s.want_cover, act, std::mem::take(&mut s.news), s.wished.waits())
         };
 
         if !enabled {
@@ -2661,6 +2745,7 @@ fn media_session_loop(shared: Shared, gen: Arc<AtomicU64>) {
         }
 
         if let Some(act) = action {
+            pressed_at = Some(Instant::now());
             let mut handled = false;
             if let Some(on) = &listening {
                 if let Ok(session) = on.players.GetCurrentSession() {
@@ -2670,11 +2755,11 @@ fn media_session_loop(shared: Shared, gen: Arc<AtomicU64>) {
                         MediaAction::Prev => session.TrySkipPreviousAsync().and_then(|o| o.join()),
                         MediaAction::Shuffle => {
                             let on = shared.0.lock().unwrap().info.shuffle.unwrap_or(false);
-                            session.TryChangeShuffleActiveAsync(!on).and_then(|o| o.join())
+                            session.TryChangeShuffleActiveAsync(on).and_then(|o| o.join())
                         }
                         MediaAction::Repeat => {
                             let now = shared.0.lock().unwrap().info.repeat.unwrap_or(RepeatMode::Off);
-                            session.TryChangeAutoRepeatModeAsync(windows_repeat(now.next())).and_then(|o| o.join())
+                            session.TryChangeAutoRepeatModeAsync(windows_repeat(now)).and_then(|o| o.join())
                         }
                     };
                     handled = res.is_ok();
@@ -2694,6 +2779,7 @@ fn media_session_loop(shared: Shared, gen: Arc<AtomicU64>) {
             cover_looks = COVER_LOOKS;
         }
         let ask = news.any
+            || waiting
             || action.is_some()
             || (want_cover && cover_looks > 0)
             || !listening.as_ref().is_some_and(Listening::hears_all)
@@ -2796,6 +2882,8 @@ fn media_session_loop(shared: Shared, gen: Arc<AtomicU64>) {
 
         {
             let mut s = shared.0.lock().unwrap();
+            let mut shows_more = false;
+            s.wished.hold(&mut next_info, Instant::now());
             if !want_cover || !next_info.active {
                 cover_song = Default::default();
                 cover_file.clear();
@@ -2806,18 +2894,25 @@ fn media_session_loop(shared: Shared, gen: Arc<AtomicU64>) {
             }
             if let Some(cover) = next_cover {
                 s.cover = cover;
+                shows_more = true;
                 gen.fetch_add(1, Ordering::Release);
             }
             if s.info != next_info {
+                // The bar of a song moves with the next drawing, everything else at once.
+                shows_more |= MediaSessionInfo { progress: s.info.progress, ..next_info.clone() } != s.info;
                 s.info = next_info;
                 gen.fetch_add(1, Ordering::Release);
             }
             if s.stop {
                 return;
             }
+            if shows_more {
+                s.drawer.wake();
+            }
             if !s.pending.is_empty() || s.news.any {
                 continue;
             }
+            let wait = if s.wished.waits() { wait.min(MEDIA_LEAST_GAP) } else { wait };
             let (guard, _) = shared.1.wait_timeout(s, wait).unwrap();
             if guard.stop {
                 return;
@@ -3172,6 +3267,34 @@ mod tests {
         assert_eq!(played_part(50, 100, 0, 9_000, true), 0.5);
         assert_eq!(played_part(50, 100, 2_000, 1_000, true), 0.5);
         assert_eq!(played_part(5, 0, 0, 0, true), 0.0);
+    }
+
+    #[test]
+    fn a_pressed_button_shows_at_once_and_waits_for_the_player() {
+        let start = Instant::now();
+        let mut wished = Wished::default();
+        let mut shown = MediaSessionInfo { active: true, shuffle: Some(false), ..Default::default() };
+        wished.press(MediaAction::PlayPause, &mut shown, start);
+        assert!(shown.playing);
+
+        let old = MediaSessionInfo { active: true, shuffle: Some(false), ..Default::default() };
+        let mut told = old.clone();
+        wished.hold(&mut told, start + Duration::from_millis(100));
+        assert!(told.playing && wished.waits());
+
+        let mut told = MediaSessionInfo { playing: true, ..old.clone() };
+        wished.hold(&mut told, start + Duration::from_millis(200));
+        assert!(told.playing && !wished.waits());
+
+        wished.press(MediaAction::Shuffle, &mut shown, start);
+        assert_eq!(shown.shuffle, Some(true));
+        let mut told = old.clone();
+        wished.hold(&mut told, start + WISH_LASTS);
+        assert!(told == old && !wished.waits());
+
+        let mut nothing = MediaSessionInfo::default();
+        wished.press(MediaAction::PlayPause, &mut nothing, start);
+        assert!(!nothing.playing && !wished.waits());
     }
 
     #[test]

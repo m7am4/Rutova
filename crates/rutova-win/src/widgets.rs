@@ -103,6 +103,7 @@ struct WidgetWindow {
     hover_pt: Option<(f32, f32)>,
     hovered: bool,
     drag_start: Option<DragState>,
+    pressed: bool,
     slider_drag: Option<WidgetAction>,
 
     prev_hm: Option<(u32, u32)>,
@@ -249,6 +250,7 @@ impl DesktopWidgetsController {
         let mut s = self.sink.lock().unwrap();
         s.notify_hwnd = hwnd.0 as isize;
         s.notify_msg = msg;
+        self.media_worker.set_notify_target(hwnd.0 as isize, msg);
     }
 
     pub fn invalidate_hardware_caches(&mut self) {
@@ -687,6 +689,7 @@ impl DesktopWidgetsController {
                 light_theme,
                 is_hovered: win.hovered,
                 is_dragging: win.drag_start.is_some_and(|d| d.dragging),
+                pressed: win.pressed,
                 effective_locked,
                 hover_pt: win.hover_pt,
             };
@@ -740,6 +743,7 @@ impl DesktopWidgetsController {
                 if let Some(dib) = &win.dib {
                     if self.canvas.begin(dib, total_scale) {
                         win.hits = render_widget(&mut self.canvas, &eff_inst, base_w, base_h, &rdata);
+                        catch_clicks(&mut self.canvas, &win.hits, (!effective_locked).then_some((base_w, base_h)));
                         self.canvas.end();
 
                         let src_pt = POINT { x: 0, y: 0 };
@@ -910,6 +914,7 @@ impl DesktopWidgetsController {
                 WidgetWinInput::MouseLeave { uid } => {
                     if let Some(win) = self.windows.get_mut(&uid) {
                         win.hovered = false;
+                        win.pressed = false;
                         win.hover_pt = None;
                     }
                 }
@@ -923,6 +928,7 @@ impl DesktopWidgetsController {
                 }
                 WidgetWinInput::CaptureChanged { uid } => {
                     if let Some(win) = self.windows.get_mut(&uid) {
+                        win.pressed = false;
                         win.drag_start = None;
                         win.slider_drag = None;
                     }
@@ -1038,6 +1044,7 @@ impl DesktopWidgetsController {
             return;
         };
         let (lx, ly) = Self::client_px_to_dip(win, x_px, y_px);
+        win.pressed = true;
         if let Some((_, hz)) = Self::hit_test(win, lx, ly) {
             if matches!(
                 hz.action,
@@ -1094,6 +1101,7 @@ impl DesktopWidgetsController {
             unsafe {
                 let _ = ReleaseCapture();
             }
+            win.pressed = false;
             let was_slider = win.slider_drag.take().is_some();
             let drag = win.drag_start.take();
             let was_dragging = drag.is_some_and(|d| d.dragging);
@@ -1509,6 +1517,7 @@ impl DesktopWidgetsController {
                 light_theme: false,
                 is_hovered: false,
                 is_dragging: false,
+                pressed: false,
                 effective_locked: true,
                 hover_pt: None,
             };
@@ -1654,6 +1663,20 @@ pub fn new_widget(entry: &rutova_core::widgets::WidgetCatalogEntry, uid: String,
     let mut widget = WidgetInstance::from_catalog(entry, uid, x, y);
     follow_windows_clock(&mut widget);
     widget
+}
+
+/// Windows lets clicks fall through empty pixels, so places to click get a layer nobody can see.
+/// `whole` is the size of a widget that can be dragged by any part of it.
+fn catch_clicks(canvas: &mut PremulWidgetCanvas, hits: &[HitZone], whole: Option<(f32, f32)>) {
+    const UNSEEN: f32 = 1.5 / 255.0;
+    if let Some((w, h)) = whole {
+        canvas.fill_rr(0.0, 0.0, w, h, 0.0, 0x000000, UNSEEN);
+        return;
+    }
+    for zone in hits {
+        let r = &zone.rect;
+        canvas.fill_rr(r.left, r.top, r.right - r.left, r.bottom - r.top, 0.0, 0x000000, UNSEEN);
+    }
 }
 
 /// The music card moves to its own song, and not to a call or another app while the song is paused.
@@ -1982,6 +2005,7 @@ fn widget_sample_pixels(
         light_theme: false,
         is_hovered: false,
         is_dragging: false,
+        pressed: false,
         effective_locked: true,
         hover_pt: None,
     };
@@ -2110,6 +2134,7 @@ fn compute_widget_sig(
     data.is_dragging.hash(&mut h);
     if interactive {
         data.is_hovered.hash(&mut h);
+        data.pressed.hash(&mut h);
         if data.is_hovered {
             if let Some((hx, hy)) = data.hover_pt {
                 ((hx / 4.0).round() as i32).hash(&mut h);
@@ -2472,6 +2497,7 @@ fn create_widget_window(
         hover_pt: None,
         hovered: false,
         drag_start: None,
+        pressed: false,
         slider_drag: None,
         prev_hm: None,
         flip_started_at: None,
@@ -2698,6 +2724,27 @@ mod tests {
     fn the_music_card_ignores_a_call_while_its_song_is_paused() {
         assert!(!hears("music_card", false) && hears("music_card", true));
         assert!(hears("tile_sound", false));
+    }
+
+    #[test]
+    fn a_see_through_widget_catches_clicks_where_it_can_be_clicked() {
+        let _com = crate::real_desk::Com::start();
+        let (w, h) = (120, 60);
+        let mut canvas = PremulWidgetCanvas::new();
+        let zones = [HitZone::new(10.0, 10.0, 28.0, 26.0, WidgetAction::CalPrev)];
+        let mut alpha = |zones: &[HitZone], whole| {
+            let dib = WidgetDib::new(w, h).unwrap();
+            assert!(canvas.begin(&dib, 1.0));
+            catch_clicks(&mut canvas, zones, whole);
+            canvas.end();
+            let pixels = dib.copy_bgra();
+            move |x: usize, y: usize| pixels[(y * w as usize + x) * 4 + 3]
+        };
+        let locked = alpha(&zones, None);
+        assert!((1..=3).contains(&locked(12, 12)) && (1..=3).contains(&locked(36, 34)));
+        assert_eq!(locked(60, 30), 0);
+        let loose = alpha(&zones, Some((w as f32, h as f32)));
+        assert!((1..=3).contains(&loose(60, 30)) && (1..=3).contains(&loose(118, 58)));
     }
 
     #[test]

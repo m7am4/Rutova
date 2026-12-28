@@ -2668,17 +2668,20 @@ impl App {
         }
         self.looking = true;
         let desk_picture = self.desk_picture.clone();
+        let over_all = self.monitor_mode == "span";
         let (raw, slot) = (self.window.0 as isize, Arc::clone(&self.seen_pending));
         let widgets = self.widgets.widgets.clone();
         let read = move || {
             let _com = rutova_win::real_desk::Com::start();
             let ours = !desk_picture.0.is_empty();
-            let picture = if ours { Some(PathBuf::from(&desk_picture.0)) } else { rutova_win::real_desk::windows_wallpaper() };
+            let picture = if ours { Some((PathBuf::from(&desk_picture.0), over_all)) } else { rutova_win::real_desk::windows_wallpaper() };
             let fit = if ours { desk_picture.1.clone() } else { rutova_win::real_desk::windows_fit().into() };
             let colour = if ours { Some(0) } else { rutova_win::real_desk::windows_colour() };
-            let shown = picture.as_deref().map(|path| path.to_string_lossy().into_owned()).unwrap_or_default();
+            let shown = picture.as_ref().map(|(path, _)| path.to_string_lossy().into_owned()).unwrap_or_default();
             let facts = std::thread::spawn(move || rutova_win::widgets::use_real_facts(&widgets, &shown));
-            let wallpaper = picture.and_then(|path| imaging::read_still(&path, 1280, 720).ok()).map(Arc::new);
+            let wallpaper = picture
+                .and_then(|(path, over_all)| rutova_win::real_desk::on_main_screen(&path, over_all, (1280, 720)))
+                .map(Arc::new);
             let desk = rutova_win::real_desk::read();
             desktop_preview::Seen { desk, wallpaper, fit, colour, desk_picture, sample: facts.join().ok() }
         };

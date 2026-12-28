@@ -185,7 +185,7 @@ pub struct HitZone {
 }
 
 impl HitZone {
-    fn new(x: f32, y: f32, w: f32, h: f32, action: WidgetAction) -> Self {
+    pub(crate) fn new(x: f32, y: f32, w: f32, h: f32, action: WidgetAction) -> Self {
         Self {
             rect: D2D_RECT_F {
                 left: x,
@@ -241,6 +241,8 @@ pub struct WidgetRenderData<'a> {
     pub light_theme: bool,
     pub is_hovered: bool,
     pub is_dragging: bool,
+    /// The mouse button is down on it.
+    pub pressed: bool,
     pub effective_locked: bool,
     pub hover_pt: Option<(f32, f32)>,
 }
@@ -673,7 +675,7 @@ impl PremulWidgetCanvas {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn fill_rr(&self, x: f32, y: f32, w: f32, h: f32, rad: f32, rgb: u32, alpha: f32) {
+    pub(crate) fn fill_rr(&self, x: f32, y: f32, w: f32, h: f32, rad: f32, rgb: u32, alpha: f32) {
         let (Some(t), Some(b)) = (&self.target, &self.brush) else {
             return;
         };
@@ -1769,7 +1771,8 @@ fn render_music_card(
         let cx = x + cell / 2.0;
         let over = works && pt_in_rect(data.hover_pt, x, cy - 21.0, cell, 42.0);
         if index == 2 {
-            c.fill_circle(cx, cy, if over { 20.0 } else { 19.0 }, pal.ink, 1.0);
+            let size = if over && data.pressed { 17.0 } else if over { 20.0 } else { 19.0 };
+            c.fill_circle(cx, cy, size, pal.ink, 1.0);
             let inside = if is_light_ink(pal) { 0x1C1C1F } else { 0xFFFFFF };
             if media.playing {
                 draw_icon_pause(c, cx, cy, inside, 1.0);
@@ -1778,7 +1781,7 @@ fn render_music_card(
             }
         } else {
             if over {
-                c.fill_circle(cx, cy, 16.0, pal.ink, 0.12);
+                c.fill_circle(cx, cy, 16.0, pal.ink, if data.pressed { 0.34 } else { 0.12 });
             }
             match index {
                 0 => draw_shuffle(c, cx, cy, pal.ink, button_strength(media.shuffle)),
@@ -3358,6 +3361,11 @@ fn render_month_calendar(
     let cmon = data.cal_month;
     let is_current_month = cyear == data.year && cmon == data.month;
 
+    for x in [10.0, w - 38.0] {
+        if pt_in_rect(data.hover_pt, x, 10.0, 28.0, 26.0) {
+            c.fill_circle(x + 14.0, 22.0, 12.0, pal.ink, if data.pressed { 0.34 } else { 0.12 });
+        }
+    }
     draw_icon_chevron_left(c, 22.0, 22.0, pal.sub_ink, 0.85);
     draw_icon_chevron_right(c, w - 22.0, 22.0, pal.sub_ink, 0.85);
     c.draw_text(
