@@ -3626,7 +3626,8 @@ impl App {
             .unwrap_or(0);
         for (index, entry) in self.library.entries.iter().enumerate() {
             let title = text(entry, "path", "").to_lowercase();
-            if !title.contains(&needle)
+            if self.library.is_hidden_copy(entry)
+                || !title.contains(&needle)
                 || ((sort == 3 || self.library_filter == 1) && !flag(entry, "favorite"))
                 || (self.library_filter == 2 && !flag(entry, "pinned"))
             {
@@ -3722,10 +3723,45 @@ impl App {
         self.job("status", false);
     }
 
+    /// The list shows your own files. The lighter copy that plays stays behind them.
+    fn stay_on_own_file(&mut self) {
+        let own = self.library.own_path(&self.path);
+        if own == self.path {
+            return;
+        }
+        if let Some(index) = self.library.find(&own) {
+            self.path = own;
+            self.preview = self.library.entries[index].clone();
+            self.preview_bitmap = self.library_bitmaps.get(&text(&self.preview, "poster", "")).cloned();
+            self.thumbnail = self.preview_bitmap.clone();
+            self.still_dirty = true;
+            self.save();
+            self.refresh_library();
+            self.load_thumbnail();
+        }
+    }
+
+    fn drop_old_copies(&mut self) {
+        let folder = self.directory.join("Prepared");
+        let mut used = self.current_asset.clone();
+        for name in ["config.json", "selection.json", "playlists.json"] {
+            let file = self.directory.join(name);
+            if file.is_file() {
+                let Ok(content) = std::fs::read_to_string(file) else {
+                    return;
+                };
+                used.push_str(&content);
+            }
+        }
+        self.library.drop_old_copies(&folder, &used);
+    }
+
     fn select_library(&mut self, index: usize, apply_now: bool) {
         if index >= self.library.entries.len() {
             return;
         }
+        let own = self.library.own_path(&text(&self.library.entries[index], "path", ""));
+        let index = if apply_now { index } else { self.library.find(&own).unwrap_or(index) };
         if self.busy {
             self.pending_selection = text(&self.library.entries[index], "path", "");
             self.pending_selection_apply |= apply_now;
@@ -6885,7 +6921,11 @@ impl App {
         } else if id == REMOVE_ITEM {
             if let Some(index) = self.selected_library() {
                 let selected = self.library.find(&self.path) == Some(index);
-                self.library.remove(index);
+                let own = text(&self.library.entries[index], "path", "");
+                self.library.entries.retain(|entry| text(entry, "original_path", "") != own);
+                if let Some(index) = self.library.find(&own) {
+                    self.library.remove(index);
+                }
                 if selected {
                     self.path.clear();
                     self.preview = Json::Null;
@@ -8579,7 +8619,8 @@ impl App {
                     if let Some(entry) = self.library.find(&copy) {
                         self.library.remove(entry);
                     }
-                    if let Some(index) = self.library.find(&self.path) {
+                    let own = self.library.own_path(&self.path);
+                    if let Some(index) = self.library.find(&own) {
                         self.library.entries[index].set("prepared_path", "");
                         self.library.entries[index].set("prepared_revision", "");
                         let _ = self.library.save();
@@ -9541,6 +9582,7 @@ impl App {
                 self.load_thumbnail();
             }
         }
+        self.stay_on_own_file();
         if !result.reply.is_null() {
             self.display_status(&result.reply);
             self.sync_update_badge();
@@ -9552,8 +9594,11 @@ impl App {
             self.library.refresh_recent();
             self.library.last_used = self.current_asset.clone();
             let _ = self.library.save();
-            self.refresh_library();
             self.save();
+            if result.error.is_empty() {
+                self.drop_old_copies();
+            }
+            self.refresh_library();
         }
         self.enabled();
         if (result.action == "apply" || result.action == "settings") && result.error.is_empty() {
@@ -9693,6 +9738,7 @@ impl App {
                 }
             }
         }
+        let active = self.library.own_path(&active);
         if self.current_asset != active {
             self.current_asset = active;
             self.library.refresh_recent();

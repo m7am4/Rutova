@@ -85,8 +85,10 @@ impl Library {
                     continue;
                 };
                 if let Some(at) = row.get("at") {
+                    let own = self.own_path(path);
                     for entry in &mut self.entries {
-                        if entry.get("path").and_then(Json::as_str) == Some(path) {
+                        let listed = entry.get("path").and_then(Json::as_str);
+                        if listed == Some(path) || listed == Some(own.as_str()) {
                             entry.set("recent", at.clone());
                         }
                     }
@@ -112,6 +114,53 @@ impl Library {
         self.entries
             .iter()
             .position(|entry| entry.get("path").and_then(Json::as_str) == Some(path))
+    }
+
+    // ---- Lighter copies ----
+
+    /// The person's own file behind a lighter copy, or the same path when it is not a copy.
+    pub fn own_path(&self, path: &str) -> String {
+        self.find(path)
+            .and_then(|index| self.entries[index].str_field("original_path"))
+            .filter(|own| self.find(own).is_some() && std::path::Path::new(own).is_file())
+            .unwrap_or(path)
+            .to_string()
+    }
+
+    pub fn is_hidden_copy(&self, item: &Json) -> bool {
+        item.str_field("path").is_some_and(|path| self.own_path(path) != path)
+    }
+
+    /// Deletes copies in `folder` that were replaced or whose own file left the list.
+    /// `used` names everything that is still set to play.
+    pub fn drop_old_copies(&mut self, folder: &std::path::Path, used: &str) {
+        let before = self.entries.len();
+        let entries = self.entries.clone();
+        self.entries.retain(|item| {
+            let path = item.str_field("path").unwrap_or("");
+            let own = item.str_field("original_path").unwrap_or("");
+            let file = std::path::Path::new(path);
+            let name = file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let mark = name.rsplit("-lite-").next().unwrap_or(&name);
+            let current = entries.iter().any(|entry| {
+                entry.str_field("path") == Some(own) && entry.str_field("prepared_path") == Some(path)
+            });
+            let replaced = entries.iter().any(|entry| entry.str_field("path") == Some(own)) && !current;
+            if own.is_empty() || !replaced || name.is_empty() || file.parent() != Some(folder) || used.contains(mark) {
+                return true;
+            }
+            if file.is_file() && std::fs::remove_file(file).is_err() {
+                return true;
+            }
+            let poster = std::path::Path::new(item.str_field("poster").unwrap_or(""));
+            if poster.parent() == Some(folder) {
+                let _ = std::fs::remove_file(poster);
+            }
+            false
+        });
+        if self.entries.len() != before {
+            let _ = self.save();
+        }
     }
 
     pub fn fresh(&self, item: &Json) -> bool {
@@ -277,6 +326,38 @@ mod tests {
             lib.entries[0].str_field("prepared_path"),
             Some(r"C:\wall\prep.mp4")
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_copy_hides_behind_its_own_file_and_a_replaced_one_is_deleted() {
+        let dir = std::env::temp_dir().join(format!("rutova-copies-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let make = |name: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, "x").unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let (own, old, playing, new) = (make("own.mp4"), make("old.mp4"), make("playing.mp4"), make("new.mp4"));
+        let mut lib = Library { entries: Vec::new(), last_used: String::new(), directory: dir.join("list") };
+        std::fs::create_dir_all(&lib.directory).unwrap();
+        let entry = |path: &str, original: &str, prepared: &str| {
+            let mut item = Json::object();
+            item.set("path", path).set("original_path", original).set("prepared_path", prepared);
+            item
+        };
+        lib.entries = vec![entry(&own, "", &new), entry(&old, &own, ""), entry(&playing, &own, ""), entry(&new, &own, "")];
+        assert_eq!((lib.own_path(&new), lib.own_path(&own)), (own.clone(), own.clone()));
+        assert!(lib.is_hidden_copy(&lib.entries[1]) && !lib.is_hidden_copy(&lib.entries[0]));
+
+        lib.drop_old_copies(&dir, "a screen plays playing.mp4");
+        let exists = |path: &str| std::path::Path::new(path).is_file();
+        assert!(exists(&own) && !exists(&old) && exists(&playing) && exists(&new));
+        assert_eq!(lib.entries.len(), 3);
+
+        std::fs::remove_file(&own).unwrap();
+        assert_eq!(lib.own_path(&new), new, "a copy shows again when its own file is gone");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
