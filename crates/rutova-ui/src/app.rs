@@ -5549,7 +5549,7 @@ impl App {
             for pane in [Pane::Center, Pane::Right] {
                 let mut viewport = self.viewport(pane);
                 let right = pane == Pane::Right;
-                if right {
+                if on_panel(viewport) {
                     viewport.x += slide;
                 }
                 let offset = self.drawn_scroll(pane);
