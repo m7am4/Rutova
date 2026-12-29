@@ -52,7 +52,7 @@ The installer isn't signed, so Windows may show a warning before it opens.
     <td width="50%"><img src="docs/images/app-desktop.png" alt="Desktop page with taskbar styles shown on your own wallpaper" width="100%" /></td>
     <td width="50%" valign="top">
       <h3>Taskbar</h3>
-      Five styles (Clear, Pill, Islands, Shelf and Prism) or your own mix, shown on your own wallpaper before you pick one. Add live CPU, memory, graphics, network and disk numbers, seconds on the clock, and close apps with a middle click on their icon. Or add a top bar with menus, icons and a clock, like on a Mac.
+      Five styles (Clear, Pill, Islands, Shelf and Prism) or your own mix, shown on your own wallpaper before you pick one. Add live CPU, memory, graphics, network and disk numbers, seconds on the clock, and close apps with a middle click on their icon. Or swap it for a top bar with menus, icons and a clock, like on a Mac.
     </td>
   </tr>
   <tr>
