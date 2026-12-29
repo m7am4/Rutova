@@ -437,6 +437,8 @@ impl State {
             }
         }
         self.later(TIMER_CLOCK, until_next_minute());
+        // Maximized windows need a moment to make room, and look like full screen until then.
+        self.later(TIMER_LAYOUT, 500);
     }
 
     /// Something moved the room at the screen's edge.
@@ -458,6 +460,10 @@ impl State {
             if let Some((_, screen, _)) = screens.iter().find(|one| one.0 == on) {
                 bar.area = take_room(bar.window, *screen, (HEIGHT * bar.scale).round() as i32);
             }
+        }
+        self.look_for_full_screen();
+        if self.bars.iter().any(|bar| bar.covered) {
+            self.later(TIMER_LAYOUT, 3_000);
         }
         self.draw_bars();
     }
