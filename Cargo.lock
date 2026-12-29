@@ -115,14 +115,14 @@ dependencies = [
 
 [[package]]
 name = "rutova-core"
-version = "3.1.1"
+version = "3.2.0"
 dependencies = [
  "windows-core",
 ]
 
 [[package]]
 name = "rutova-draw"
-version = "3.1.1"
+version = "3.2.0"
 dependencies = [
  "rutova-win",
  "windows",
@@ -131,7 +131,7 @@ dependencies = [
 
 [[package]]
 name = "rutova-media"
-version = "3.1.1"
+version = "3.2.0"
 dependencies = [
  "rutova-core",
  "rutova-win",
@@ -141,7 +141,7 @@ dependencies = [
 
 [[package]]
 name = "rutova-runtime"
-version = "3.1.1"
+version = "3.2.0"
 dependencies = [
  "embed-resource 3.0.12",
  "rutova-core",
@@ -152,7 +152,7 @@ dependencies = [
 
 [[package]]
 name = "rutova-search"
-version = "3.1.1"
+version = "3.2.0"
 dependencies = [
  "embed-resource 3.0.12",
  "rutova-core",
@@ -164,7 +164,7 @@ dependencies = [
 
 [[package]]
 name = "rutova-taskbar-tap"
-version = "3.1.1"
+version = "3.2.0"
 dependencies = [
  "embed-resource 2.5.2",
  "rutova-core",
@@ -174,7 +174,7 @@ dependencies = [
 
 [[package]]
 name = "rutova-ui"
-version = "3.1.1"
+version = "3.2.0"
 dependencies = [
  "embed-resource 3.0.12",
  "rutova-core",
@@ -188,7 +188,7 @@ dependencies = [
 
 [[package]]
 name = "rutova-win"
-version = "3.1.1"
+version = "3.2.0"
 dependencies = [
  "rutova-core",
  "windows",

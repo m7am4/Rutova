@@ -59,6 +59,8 @@ use rutova_win::session::{
 use rutova_win::start_menu::StartMenuController;
 use rutova_win::strings::to_wide;
 use rutova_win::taskbar::{TapStatus, TaskbarController};
+use rutova_core::top_bar::TopBarSettings;
+use rutova_win::top_bar::TopBar;
 use rutova_win::taskbar_hud::{HudTaskbarContext, TaskbarHudController};
 use rutova_win::telemetry::SystemTelemetry;
 use rutova_win::tray::{Action as TrayAction, RuntimeTray, TRAY_CALLBACK};
@@ -281,6 +283,8 @@ pub struct Controller {
     taskbar_hud_settings: TaskbarHudSettings,
     taskbar_hud: TaskbarHudController,
     taskbar_hud_dirty: bool,
+    top_bar_settings: TopBarSettings,
+    top_bar: TopBar,
     telemetry: SystemTelemetry,
     widgets_settings: WidgetsSettings,
     widgets: DesktopWidgetsController,
@@ -442,6 +446,8 @@ impl Controller {
             taskbar_hud_settings: TaskbarHudSettings::default(),
             taskbar_hud: TaskbarHudController::new(),
             taskbar_hud_dirty: false,
+            top_bar_settings: TopBarSettings::default(),
+            top_bar: TopBar::default(),
             telemetry: SystemTelemetry::new(),
             widgets_settings: WidgetsSettings::default(),
             widgets: DesktopWidgetsController::new(),
@@ -639,6 +645,13 @@ impl Controller {
                 self.widgets_settings = parsed;
             }
         }
+        let bar_path = self.directory.join("top-bar.json");
+        if let Ok(parsed) =
+            fileio::read_json(&bar_path, fileio::MESSAGE_LIMIT).and_then(|value| TopBarSettings::parse(&value))
+        {
+            self.top_bar_settings = parsed;
+            self.top_bar.apply(&self.top_bar_settings);
+        }
         self.search_settings = search_host::saved_settings(&self.directory);
         let _ = self.radial.init(self.window, &self.radial_settings, &self.directory);
         self.sync_radial_visibility();
@@ -681,6 +694,7 @@ impl Controller {
             app_wheel: self.radial_settings.enabled,
             widgets: self.widgets_settings.any_active(),
             search: self.search_settings.enabled,
+            top_bar: self.top_bar_settings.enabled,
         }
     }
 
@@ -3972,6 +3986,17 @@ impl Controller {
                 self.persist_status_throttled();
                 Ok(self.snapshot(false))
             }
+            "top-bar-config" => {
+                self.top_bar_settings = TopBarSettings::parse(&command.payload)?;
+                let _ = fileio::write_json(&self.directory.join("top-bar.json"), &self.top_bar_settings.json());
+                self.top_bar.apply(&self.top_bar_settings);
+                self.attach_tray();
+                if self.state == "starting" {
+                    self.state = "desktop-tools".into();
+                }
+                self.persist_status_throttled();
+                Ok(self.snapshot(false))
+            }
             "taskbar-hud-restore" => {
                 self.taskbar_hud_settings = TaskbarHudSettings {
                     enabled: false,
@@ -4790,6 +4815,7 @@ impl Controller {
         value.set("notifications_sent", f64::from(self.notifications_sent));
         value.set("taskbar", self.taskbar.status_json());
         value.set("taskbar_hud", self.taskbar_hud.status_json());
+        value.set("top_bar", self.top_bar.is_on());
         value.set("widgets", self.widgets.status_json());
         value.set("start_menu", self.start_menu.status_json());
         value.set("radial", self.radial.status_json());
@@ -5285,6 +5311,7 @@ impl Controller {
         }
         self.stop_domain();
         self.middle_close.set(false);
+        self.top_bar.restore();
         self.taskbar_hud.restore();
         self.widgets.restore();
         self.taskbar.restore();
@@ -5798,6 +5825,7 @@ impl Drop for Controller {
         self.hotkeys.unregister();
         self.mouse_trigger.unregister();
         self.middle_close.set(false);
+        self.top_bar.restore();
         self.taskbar_hud.restore();
         self.widgets.restore();
         self.taskbar.restore();

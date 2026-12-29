@@ -4,6 +4,7 @@ use rutova_core::radial::RadialSettings;
 use rutova_core::start_menu::StartMenuSettings;
 use rutova_core::taskbar::TaskbarSettings;
 use rutova_core::taskbar_hud::TaskbarHudSettings;
+use rutova_core::top_bar::TopBarSettings;
 use rutova_core::widgets::WidgetsSettings;
 use rutova_core::{Json, Result};
 use rutova_win::fileio;
@@ -17,6 +18,7 @@ pub struct DesktopTools {
     pub app_wheel: bool,
     pub widgets: bool,
     pub search: bool,
+    pub top_bar: bool,
 }
 
 impl DesktopTools {
@@ -36,6 +38,7 @@ impl DesktopTools {
             app_wheel: on(&file("radial-wheel.json"), RadialSettings::parse, |s| s.enabled),
             widgets: on(&file("widgets.json"), WidgetsSettings::parse, |s| s.any_active()),
             search: crate::search_host::saved_settings(directory).enabled,
+            top_bar: on(&file("top-bar.json"), TopBarSettings::parse, |s| s.enabled),
         }
     }
 
@@ -46,6 +49,7 @@ impl DesktopTools {
             || self.app_wheel
             || self.widgets
             || self.search
+            || self.top_bar
     }
 }
 
@@ -63,7 +67,7 @@ pub fn stays_after(verb: &str, tools: DesktopTools) -> bool {
 mod tests {
     use super::*;
 
-    fn each_tool() -> [DesktopTools; 6] {
+    fn each_tool() -> [DesktopTools; 7] {
         let off = DesktopTools::default();
         [
             DesktopTools { taskbar: true, ..off },
@@ -72,6 +76,7 @@ mod tests {
             DesktopTools { app_wheel: true, ..off },
             DesktopTools { widgets: true, ..off },
             DesktopTools { search: true, ..off },
+            DesktopTools { top_bar: true, ..off },
         ]
     }
 

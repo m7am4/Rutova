@@ -1354,6 +1354,24 @@ mod copy_tests {
     use super::*;
 
     #[test]
+    fn a_living_wallpaper_is_kept_as_a_picture_and_plays_as_a_moving_one() {
+        let _com = ComInit::new().unwrap();
+        let folder = std::env::temp_dir().join(format!("rutova-scene-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        for info in &rutova_core::scene::SCENES {
+            let file = folder.join(format!("{}{}", info.slug, rutova_core::scene::SCENE_ENDING));
+            let (pixels, w, h) = rutova_core::scene::Scene::poster(info.kind, 640, 360);
+            imaging::save_png_from_bgra(&pixels, w, h, &file, w, h).unwrap();
+            imaging::validate_image(&file).unwrap();
+            let poster = folder.join("poster.png");
+            let facts = make_preview(&file, &poster).unwrap();
+            assert_eq!((facts.str_field("kind"), facts.str_field("codec")), (Some("gif"), Some("Living")));
+            assert!(poster.is_file() && media_kind_for_path(&poster) == "image");
+        }
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
     #[ignore = "makes a copy of RUTOVA_VIDEO at RUTOVA_COPY"]
     fn make_one_copy() {
         let source = std::env::var("RUTOVA_VIDEO").unwrap();

@@ -174,7 +174,42 @@ pub fn draw(c: &mut Canvas, screen: Rect, v: &View, rise: f32) {
     }
     c.clip(screen);
     taskbar(c, screen, bar_h, v);
+    if v.top_bar.enabled {
+        top_bar(c, Rect::new(screen.x, screen.y, screen.w, (bar_h * 0.62).max(20.0)), v);
+    }
     c.unclip();
+}
+
+fn top_bar(c: &mut Canvas, bar: Rect, v: &View) {
+    c.fill_rgba(bar, PURE_BLACK, f32::from(v.top_bar.darkness) / 100.0, 0.0);
+    let unit = bar.h / 28.0;
+    let size = 11.0 * unit;
+    let mut say = |text: &str, x: f32, bold: bool| {
+        let w = c.text_width(text, size, bold) + 2.0;
+        c.label(text, Rect::new(x, bar.y, w, bar.h), size, WHITE, bold, false);
+        w
+    };
+    let mut x = bar.x + 40.0 * unit;
+    x += say("Rutova", x, true) + 18.0 * unit;
+    if v.top_bar.menus {
+        for name in ["File", "Edit", "View", "Window"] {
+            x += say(name, x, false) + 18.0 * unit;
+        }
+    }
+    let (time, _) = &v.clock;
+    let clock = c.text_width(time, size, true) + 2.0;
+    let mut right = bar.right() - 14.0 * unit - clock;
+    c.label(time, Rect::new(right, bar.y, clock, bar.h), size, WHITE, true, false);
+    if v.top_bar.signs {
+        for sign in ['\u{E9E9}', '\u{E721}', '\u{E767}', '\u{E701}'] {
+            right -= 28.0 * unit;
+            c.symbol(sign, Rect::new(right, bar.y, 24.0 * unit, bar.h), 12.0 * unit, WHITE);
+        }
+    }
+    for (step, light) in [(0.0, 0.45), (2.6, 0.7), (5.2, 1.0)] {
+        let place = Rect::new(bar.x + (19.2 - step) * unit, bar.y + (7.0 + step) * unit, 9.0 * unit, 9.0 * unit);
+        c.fill_rgba(place, WHITE, light, 2.6 * unit);
+    }
 }
 
 /// Tiles of the app wheel in the middle of `area`, as large as they fit.

@@ -34,6 +34,7 @@ use rutova_core::settings::{
 use rutova_core::start_menu::{StartMenuSettings, START_MENU_SIZES, START_MENU_THEMES};
 use rutova_core::status::{format_control_error, output_status};
 use rutova_core::taskbar::{TaskbarSettings, UI_TASKBAR_STYLES};
+use rutova_core::top_bar::TopBarSettings;
 use rutova_core::taskbar_hud::{
     TaskbarHudSettings, CPU_UNITS, GPU_UNITS, NET_UNITS, RAM_UNITS, REFRESH_RATES, SSD_UNITS,
 };
@@ -97,6 +98,8 @@ use windows::{core::BOOL, Win32::Foundation::COLORREF};
 mod accessibility;
 #[path = "app_picker.rs"]
 mod app_picker;
+#[path = "top_bar_page.rs"]
+mod top_bar_page;
 #[path = "search_page.rs"]
 mod search_page;
 #[path = "reset.rs"]
@@ -612,6 +615,8 @@ struct App {
     live_pending: bool,
     applied_taskbar: TaskbarSettings,
     applied_hud: TaskbarHudSettings,
+    top_bar: TopBarSettings,
+    applied_top_bar: TopBarSettings,
     applied_start_menu: StartMenuSettings,
     desktop_error: String,
     system_dpi: u32,
@@ -1012,6 +1017,8 @@ impl App {
             live_pending: false,
             applied_taskbar: TaskbarSettings::default(),
             applied_hud: TaskbarHudSettings::default(),
+            top_bar: TopBarSettings::default(),
+            applied_top_bar: TopBarSettings::default(),
             applied_start_menu: StartMenuSettings::default(),
             desktop_error: String::new(),
             system_dpi: 96,
@@ -1489,6 +1496,14 @@ fn control_specs() -> Vec<(Kind, &'static str, i32)> {
         (Kind::Button, "Prism", BTN_TB_STYLE_BASE + 4),
         (Kind::Label, "Darkness · 0%", LBL_TB_OPACITY),
         (Kind::Slider, "", SLD_TB_OPACITY),
+        (Kind::Button, "Top Bar", layout::TOP_BAR_TAB),
+        (Kind::Button, "[ ] Top bar", layout::TOP_BAR_ON),
+        (Kind::Button, "[x] Menus", layout::TOP_BAR_MENUS),
+        (Kind::Button, "[x] Icons", layout::TOP_BAR_SIGNS),
+        (Kind::Button, "[x] Every screen", layout::TOP_BAR_EVERY),
+        (Kind::Label, "Darkness 40%", layout::TOP_BAR_DARK_LABEL),
+        (Kind::Slider, "", layout::TOP_BAR_DARK),
+        (Kind::Button, "Reset", layout::TOP_BAR_RESET),
         (Kind::Button, "[ ] Floating bar", CHK_TB_FLOATING),
         (Kind::Button, "[ ] Clock seconds", CHK_TB_SECONDS),
         (Kind::Button, "[ ] Middle click closes apps", CHK_TB_MIDDLE),
@@ -1889,6 +1904,8 @@ impl App {
             (CHK_TB_FLOATING, "Floating rounded taskbar shape"),
             (CHK_TB_HIDE_BORDER, "Hide top taskbar hairline"),
             (CHK_TB_MAXIMIZED, "Make taskbar solid when a window is maximized"),
+            (layout::TOP_BAR_ON, "A menu bar at the top of the screen, like on a Mac"),
+            (layout::TOP_BAR_DARK, "How dark the top bar is"),
             (CHK_TB_SECONDS, "Show seconds in the taskbar clock"),
             (CHK_TB_MIDDLE, "Close an app with the middle mouse button on its taskbar icon"),
             (SLD_TB_RADIUS, "Floating taskbar corner roundness"),
@@ -2082,6 +2099,7 @@ impl App {
             || self.taskbar != self.applied_taskbar
             || self.taskbar_hud != self.applied_hud
             || self.start_menu != self.applied_start_menu
+            || self.top_bar != self.applied_top_bar
     }
 
     /// A Desktop option changed:
@@ -2105,6 +2123,9 @@ impl App {
                 },
                 false,
             );
+        }
+        if retry || self.top_bar != self.applied_top_bar {
+            self.apply_top_bar();
         }
         if retry || self.start_menu != self.applied_start_menu {
             self.applied_start_menu = self.start_menu.clone();
@@ -2428,6 +2449,7 @@ impl App {
         self.taskbar = self.applied_taskbar.clone();
         self.taskbar_hud = self.applied_hud.clone();
         self.start_menu = self.applied_start_menu.clone();
+        self.top_bar = self.applied_top_bar.clone();
         self.desktop_changed();
     }
 
@@ -3570,6 +3592,8 @@ impl App {
         self.applied_taskbar = self.taskbar.clone();
         self.applied_hud = self.taskbar_hud.clone();
         self.applied_start_menu = self.start_menu.clone();
+        self.top_bar = top_bar_page::saved(&self.directory);
+        self.applied_top_bar = self.top_bar.clone();
         self.applied_widgets = self.widgets.clone();
         if selection_broken || lib_err || pl_err {
             self.selection_error =
@@ -3889,7 +3913,9 @@ impl App {
         let sm_supported = start_menu_supported();
         let sm_on = sm_supported && self.start_menu.enabled;
         let hud_on = self.taskbar_hud.enabled;
+        self.enable_top_bar();
         for id in [
+            layout::TOP_BAR_TAB,
             BTN_DESKTOP_TAB_TB,
             BTN_DESKTOP_TAB_STATS,
             BTN_DESKTOP_TAB_SM,
@@ -4486,6 +4512,7 @@ impl App {
                 format!("[ ] {label}")
             }
         };
+        self.set_top_bar_controls();
         let tb = self.taskbar.clone();
         if let Some(widget) = self.control_mut(CHK_TB_ENABLED) {
             widget.text = check_text(tb.enabled, "Style my taskbar");
@@ -5122,6 +5149,7 @@ impl App {
         };
         view.taskbar = self.taskbar.clone();
         view.taskbar_hud = self.taskbar_hud.clone();
+        view.top_bar = self.top_bar.clone();
         view.start_menu = self.start_menu.clone();
         view.start_menu.enabled &= start_menu_supported();
         if self.page == PAGE_DESKTOP {
@@ -5553,6 +5581,7 @@ impl App {
                     || (widget.id == BTN_RADIAL_MODE_BASE + 1
                         && self.radial.launch_mode == "hover-dwell")
                     || (widget.id == BTN_RADIAL_MODE_BASE + 2 && self.radial.launch_mode == "click")
+                    || (widget.id == layout::TOP_BAR_TAB && self.desktop_tab == layout::DESKTOP_TAB_BAR)
                     || (widget.id == BTN_DESKTOP_TAB_TB && self.desktop_tab == DESKTOP_TAB_TASKBAR)
                     || (widget.id == BTN_DESKTOP_TAB_STATS && self.desktop_tab == DESKTOP_TAB_STATS)
                     || (widget.id == BTN_DESKTOP_TAB_SM && self.desktop_tab == DESKTOP_TAB_START_MENU)
@@ -7015,6 +7044,10 @@ impl App {
             self.live_settings();
             return;
         }
+        if id == layout::TOP_BAR_DARK {
+            self.press_top_bar(id);
+            return;
+        }
         if id == SLD_TB_OPACITY || id == SLD_TB_RADIUS {
             self.taskbar.tint_rgb = 0;
             self.taskbar.use_accent_color = false;
@@ -7378,6 +7411,7 @@ impl App {
                 BTN_DESKTOP_TAB_TB
                     | BTN_DESKTOP_TAB_STATS
                     | BTN_DESKTOP_TAB_SM
+                    | layout::TOP_BAR_TAB
                     | DESKTOP_WHEEL_TAB_BUTTON
             ) {
                 self.center_scroll[PAGE_DESKTOP as usize] = 0;
@@ -7385,6 +7419,8 @@ impl App {
                 self.enter();
                 self.desktop_tab = if id == DESKTOP_WHEEL_TAB_BUTTON {
                     DESKTOP_TAB_WHEEL
+                } else if id == layout::TOP_BAR_TAB {
+                    layout::DESKTOP_TAB_BAR
                 } else if id == BTN_DESKTOP_TAB_SM {
                     DESKTOP_TAB_START_MENU
                 } else if id == BTN_DESKTOP_TAB_STATS {
@@ -8430,6 +8466,9 @@ impl App {
         if id == BTN_RADIAL_OPEN {
             self.save_radial();
             self.job("radial-toggle", false);
+            return true;
+        }
+        if self.press_top_bar(id) {
             return true;
         }
         if id == CHK_TB_ENABLED {
@@ -11353,7 +11392,7 @@ impl App {
         self.page = page.clamp(0, layout::PAGE_COUNT - 1);
         self.inspector_tab = tab.clamp(INSPECTOR_CLOSED, 3);
         if self.page == PAGE_DESKTOP {
-            self.desktop_tab = tab.clamp(0, 3);
+            self.desktop_tab = tab.clamp(0, 4);
         }
         self.settings_tab = tab.clamp(0, 4);
         self.widgets_tab = tab.clamp(0, 1);
@@ -11728,6 +11767,12 @@ mod wiring_tests {
             CHK_TB_MAXIMIZED,
             CHK_TB_SECONDS,
             CHK_TB_MIDDLE,
+            layout::TOP_BAR_TAB,
+            layout::TOP_BAR_ON,
+            layout::TOP_BAR_MENUS,
+            layout::TOP_BAR_SIGNS,
+            layout::TOP_BAR_EVERY,
+            layout::TOP_BAR_RESET,
             BTN_DESKTOP_TAB_TB,
             BTN_DESKTOP_TAB_STATS,
             BTN_DESKTOP_TAB_SM,
@@ -11876,6 +11921,7 @@ mod wiring_tests {
             VISUAL_SATURATION,
             VISUAL_HUE,
             VISUAL_SHARPNESS,
+            layout::TOP_BAR_DARK,
             SLD_TB_OPACITY,
             SLD_TB_RADIUS,
             SLD_SM_OPACITY,

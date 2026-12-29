@@ -32,6 +32,7 @@ pub mod taskbar_extras;
 pub mod taskbar_hud;
 pub mod telemetry;
 pub mod tray;
+pub mod top_bar;
 pub mod trigger;
 pub mod updates;
 pub mod video_picture;

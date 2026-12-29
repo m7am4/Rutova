@@ -157,19 +157,23 @@ pub(super) fn send_to_runtime(folder: PathBuf, identity: rutova_win::ipc::Identi
         if rutova_win::ipc::send_command(&identity, &command).is_ok() || !page.settings.enabled {
             return;
         }
-        use std::os::windows::process::CommandExt;
-        let Ok(engine) = runtime_executable() else {
-            return;
-        };
-        if std::process::Command::new(engine).arg("--start").creation_flags(0x0800_0000).spawn().is_ok() {
-            for _ in 0..100 {
-                std::thread::sleep(Duration::from_millis(20));
-                if rutova_win::ipc::pipe_present(&identity) {
-                    break;
-                }
+        start_runtime(&identity);
+    });
+}
+
+pub(super) fn start_runtime(identity: &rutova_win::ipc::Identity) {
+    use std::os::windows::process::CommandExt;
+    let Ok(engine) = runtime_executable() else {
+        return;
+    };
+    if std::process::Command::new(engine).arg("--start").creation_flags(0x0800_0000).spawn().is_ok() {
+        for _ in 0..100 {
+            std::thread::sleep(Duration::from_millis(20));
+            if rutova_win::ipc::pipe_present(identity) {
+                break;
             }
         }
-    });
+    }
 }
 
 /// Lock, close, switch and the like.

@@ -38,6 +38,7 @@ pub mod status;
 pub mod taskbar;
 pub mod taskbar_hud;
 pub mod time;
+pub mod top_bar;
 pub mod trace;
 pub mod traits;
 pub mod updates;

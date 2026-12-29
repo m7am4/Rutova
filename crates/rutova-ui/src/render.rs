@@ -54,6 +54,7 @@ pub struct View {
     pub wheel_hover: Option<usize>,
     pub wheel_picked: Option<usize>,
     pub seen: Arc<desktop_preview::Seen>,
+    pub top_bar: rutova_core::top_bar::TopBarSettings,
     pub desk_colour: Option<u32>,
     pub clock: (String, String),
     pub camera: desktop_preview::Camera,
@@ -128,6 +129,7 @@ impl Default for View {
             wheel_hover: None,
             wheel_picked: None,
             seen: Arc::default(),
+            top_bar: Default::default(),
             desk_colour: None,
             clock: ("10:24".into(), String::new()),
             camera: desktop_preview::Camera { x: 0.0, y: 0.0, w: 0.0 },
@@ -634,7 +636,7 @@ pub fn scene_tile(c: &mut Canvas, r: Rect, v: &Component, name: &str) {
     if let Some(image) = &v.image {
         c.image_rounded(image, r, radius);
     }
-    let strip = Rect::new(r.x + 6.0, r.bottom() - 28.0, r.w - 12.0, 22.0);
+    let strip = Rect::new(r.x + 6.0, r.bottom() - 25.0, r.w - 12.0, 20.0);
     c.fill_rgba(strip, PURE_BLACK, 0.72, 10.0);
     c.label(name, strip, 10.0, WHITE, true, true);
     if v.selected || v.focus {

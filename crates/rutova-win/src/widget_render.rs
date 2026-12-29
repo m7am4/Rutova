@@ -37,7 +37,7 @@ use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteTextFormat, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
     DWRITE_FONT_WEIGHT_LIGHT, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
     DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
     DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -248,15 +248,16 @@ pub struct WidgetRenderData<'a> {
 }
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
-enum FontFamilyKind {
+pub(crate) enum FontFamilyKind {
     Ui,
+    Symbol,
     Serif,
     Mono,
     Kanji,
 }
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
-enum AlignKind {
+pub(crate) enum AlignKind {
     Left,
     Center,
     Right,
@@ -942,6 +943,8 @@ impl PremulWidgetCanvas {
                     "Segoe UI"
                 }
             }
+            FontFamilyKind::Symbol if self.win11 => "Segoe Fluent Icons",
+            FontFamilyKind::Symbol => "Segoe MDL2 Assets",
             FontFamilyKind::Serif => "Georgia",
             FontFamilyKind::Mono => "Consolas",
             FontFamilyKind::Kanji => "Yu Gothic UI",
@@ -985,6 +988,22 @@ impl PremulWidgetCanvas {
         Some(fmt)
     }
 
+    pub(crate) fn text_width(&mut self, text: &str, size: f32, weight: u8) -> f32 {
+        if !self.ensure_resources() {
+            return 0.0;
+        }
+        let Some(format) = self.text_format(FontFamilyKind::Ui, size, weight, AlignKind::Left) else {
+            return 0.0;
+        };
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let mut found = DWRITE_TEXT_METRICS::default();
+        let laid = self.dwrite.as_ref().and_then(|dw| unsafe { dw.CreateTextLayout(&wide, &format, 4000.0, 100.0) }.ok());
+        if let Some(laid) = laid {
+            let _ = unsafe { laid.GetMetrics(&mut found) };
+        }
+        found.widthIncludingTrailingWhitespace.ceil()
+    }
+
     /// Lets centred text of this size go on in a second line.
     fn wrap_text(&mut self, size: f32, weight: u8, on: bool) {
         if let Some(format) = self.text_format(FontFamilyKind::Ui, size, weight, AlignKind::Center) {
@@ -996,7 +1015,7 @@ impl PremulWidgetCanvas {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_text(
+    pub(crate) fn draw_text(
         &mut self,
         text: &str,
         x: f32,

@@ -471,7 +471,7 @@ impl Command {
         if command.verb == "assign" && command.assignments.is_empty() {
             return Err(Error::new("Assignments required"));
         }
-        const VERBS: [&str; 40] = [
+        const VERBS: [&str; 41] = [
             "assign",
             "autostart",
             "playlist",
@@ -498,6 +498,7 @@ impl Command {
             "taskbar-config",
             "taskbar-restore",
             "taskbar-hud-config",
+            "top-bar-config",
             "taskbar-hud-restore",
             "start-menu-config",
             "start-menu-restore",
