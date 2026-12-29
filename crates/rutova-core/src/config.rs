@@ -38,6 +38,9 @@ pub fn keys(object: &Json, allowed: &[&str]) -> Result<()> {
 pub const MAX_ASSIGNMENTS: usize = 8;
 
 pub fn infer_media_kind(path: &str) -> &'static str {
+    if crate::scene::scene_of(path).is_some() {
+        return "gif";
+    }
     let ext = path
         .rsplit('.')
         .next()

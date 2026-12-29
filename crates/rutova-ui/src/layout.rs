@@ -1,6 +1,7 @@
 //! Pure DIP geometry:
 
 use crate::wallpaper_sources::WallpaperSources;
+use rutova_core::scene::SCENES;
 
 pub use rutova_draw::Rect;
 
@@ -83,6 +84,7 @@ pub const SETTINGS_TAB_ABOUT: i32 = 4;
 pub const WIDGETS_TAB_ADD: i32 = 0;
 pub const WIDGETS_TAB_MINE: i32 = 1;
 pub const WALLPAPER_SOURCE_BASE: i32 = 320;
+pub const SCENE_BASE: i32 = 330;
 pub const UPDATE_BUTTON: i32 = 295;
 pub const UPDATE_CHECK: i32 = 297;
 pub const APP_FOLDER: i32 = 292;
@@ -488,6 +490,12 @@ fn adjust(p: &mut Page, w: f32, tab: i32, screens: &[[i32; 4]]) {
             }
             p.row(&[245, 246, 247, 254], pane, 0.0, y, w, 74.0);
             y += 74.0 + GAP;
+            p.card(pane, 0.0, y, w, 122.0);
+            let line = Rect::new(PAD, y + 9.0, w - 2.0 * PAD, 20.0);
+            p.say(pane, line, "Living wallpapers", CaptionStyle::Title);
+            let ids: Vec<i32> = (0..SCENES.len() as i32).map(|index| SCENE_BASE + index).collect();
+            p.row(&ids, pane, 8.0, y + 36.0, w - 16.0, 78.0);
+            y += 122.0 + GAP;
             p.card(pane, 0.0, y, w, 94.0);
             let line = Rect::new(PAD, y + 9.0, w - 2.0 * PAD, 20.0);
             p.say(pane, line, "Get more wallpapers", CaptionStyle::Title);

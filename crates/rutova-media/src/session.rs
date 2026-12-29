@@ -442,6 +442,56 @@ fn read_photo(asset: &Config) -> Result<Photo> {
     Ok(ready_photo(asset, Arc::new(still.pixels), still.width, still.height))
 }
 
+/// A living wallpaper, drawn while it plays.
+struct LiveScene {
+    scene: rutova_core::scene::Scene,
+    pages: Vec<Arc<Vec<u8>>>,
+    pts: i64,
+}
+
+const SCENE_STEP: i64 = 10_000_000 / rutova_core::scene::SCENE_FPS as i64;
+const SCENE_ROUND: i64 = SCENE_STEP * rutova_core::scene::SCENE_FPS as i64 * 60;
+
+impl LiveScene {
+    fn new(kind: rutova_core::scene::SceneKind) -> Self {
+        let (width, height) = rutova_win::imaging::screen_need(false);
+        let less = (2560.0 / f64::from(width.max(height))).min(1.0);
+        let size = |side: u32| (f64::from(side) * less).round() as u32;
+        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |at| at.as_nanos() as u64);
+        Self { scene: rutova_core::scene::Scene::new(kind, size(width), size(height), seed), pages: Vec::new(), pts: 0 }
+    }
+
+    /// The next picture. A page that nobody shows any more is used again.
+    fn next(&mut self) -> Arc<Vec<u8>> {
+        self.scene.step(1.0 / rutova_core::scene::SCENE_FPS as f32, mouse_on_its_screen());
+        let mut page = match self.pages.iter().position(|page| Arc::strong_count(page) == 1) {
+            Some(free) => self.pages.swap_remove(free),
+            None => Arc::new(Vec::new()),
+        };
+        if let Some(pixels) = Arc::get_mut(&mut page) {
+            self.scene.draw(pixels);
+        }
+        if self.pages.len() < 6 {
+            self.pages.push(page.clone());
+        }
+        page
+    }
+}
+
+/// Where the mouse is, as parts of the screen it is on.
+fn mouse_on_its_screen() -> Option<(f32, f32)> {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    let mut at = windows::Win32::Foundation::POINT::default();
+    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut at).ok()?;
+        GetMonitorInfoW(MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST), &mut info).as_bool().then_some(())?;
+    }
+    let area = info.rcMonitor;
+    let (wide, tall) = ((area.right - area.left).max(1) as f32, (area.bottom - area.top).max(1) as f32);
+    Some(((at.x - area.left) as f32 / wide, (at.y - area.top) as f32 / tall))
+}
+
 enum DomainMedia {
     Video,
     Gif {
@@ -451,6 +501,7 @@ enum DomainMedia {
         pts_cursor: i64,
         loop_index: usize,
     },
+    Scene(Box<LiveScene>),
     Image {
         pixels: Option<Arc<Vec<u8>>>,
         width: u32,
@@ -2204,7 +2255,23 @@ impl MediaOwner {
         );
         let facts =
             rutova_win::fileio::file_facts(std::path::Path::new(&asset.path)).unwrap_or_default();
-        let format = if asset.kind == "gif" {
+        let scene = rutova_core::scene::scene_of(&asset.path);
+        let format = if let Some(info) = scene {
+            let live = LiveScene::new(info.kind);
+            let (width, height) = live.scene.size();
+            producer.media = DomainMedia::Scene(Box::new(live));
+            let mut fmt = VideoFormat {
+                width,
+                height,
+                rate: rutova_core::scene::SCENE_FPS,
+                denominator: 1,
+                is_bgra: true,
+                source: windows::Win32::Foundation::RECT { left: 0, top: 0, right: width as i32, bottom: height as i32 },
+                ..Default::default()
+            };
+            fmt.json.set("codec", "Living").set("width", f64::from(width)).set("height", f64::from(height));
+            fmt
+        } else if asset.kind == "gif" {
             let (frames, delays_100ns, width, height) = match preloaded {
                 Some(crate::preloader::PreloadedAsset::Gif {
                     frames,
@@ -3048,7 +3115,7 @@ impl MediaOwner {
             producer.generations = self.domains[old_domain_idx].producer.generations;
             build_asset.kind = match producer.media {
                 DomainMedia::Image { .. } => "image".into(),
-                DomainMedia::Gif { .. } => "gif".into(),
+                DomainMedia::Gif { .. } | DomainMedia::Scene(_) => "gif".into(),
                 DomainMedia::Video => "video".into(),
             };
             prepared.push(PreparedSwap {
@@ -4723,7 +4790,7 @@ impl MediaOwner {
                     .as_ref()
                     .is_some_and(|fanout| fanout.wants_read());
                 let is_video = matches!(domain.producer.media, DomainMedia::Video);
-                let is_gif = matches!(domain.producer.media, DomainMedia::Gif { .. });
+                let is_gif = matches!(domain.producer.media, DomainMedia::Gif { .. } | DomainMedia::Scene(_));
                 if (is_video || is_gif)
                     && domain.producer.eos
                     && !domain.producer.source.pending
@@ -4944,6 +5011,25 @@ impl MediaOwner {
                                                 .decoded
                                                 .fetch_add(1, Ordering::Relaxed);
                                         }
+                                    }
+                                }
+                            }
+                            DomainMedia::Scene(live) => {
+                                let pts = live.pts;
+                                let pixels = live.next();
+                                live.pts += SCENE_STEP;
+                                if live.pts >= SCENE_ROUND {
+                                    live.pts = 0;
+                                    domain.producer.eos = true;
+                                }
+                                let fanout_ok = domain.fanout.as_mut().is_some_and(|f| f.callback(token));
+                                if fanout_ok && domain.producer.timeline.observe(pts, SCENE_STEP).is_ok() {
+                                    if let Ok(due) = domain.producer.timeline.deadline(pts, now_ticks()) {
+                                        if let Some(f) = domain.fanout.as_mut() {
+                                            let page = SamplePayload::Bgra { pixels, width: fmt_w, height: fmt_h };
+                                            let _ = f.publish(token, page, pts, SCENE_STEP, due);
+                                        }
+                                        self.shared.counters.decoded.fetch_add(1, Ordering::Relaxed);
                                     }
                                 }
                             }

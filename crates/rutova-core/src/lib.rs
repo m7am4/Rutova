@@ -26,6 +26,7 @@ pub mod producer;
 pub mod radial;
 pub mod resource_gate;
 pub mod restore_journal;
+pub mod scene;
 pub mod search;
 pub mod session_gate;
 pub mod settings;

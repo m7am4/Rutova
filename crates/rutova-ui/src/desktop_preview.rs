@@ -21,7 +21,7 @@ const TEXT: u32 = 0xF5F5F5;
 const WHITE: u32 = 0xFFFFFF;
 
 const BAR_SHARE: f32 = 0.085;
-const UNKNOWN_BUTTONS: usize = 7;
+const SKELETON_BUTTONS: usize = 7;
 const UNKNOWN_GROUPS: usize = 8;
 
 /// What was last read from this PC:
@@ -255,21 +255,16 @@ fn tray_on_left(desk: &RealDesk) -> bool {
 }
 
 /// Left edge, size and gap of the icons on the taskbar, and how many there are.
-fn bar_icons(bar: Rect, desk: &RealDesk) -> (f32, f32, f32, usize) {
+fn bar_icons(bar: Rect) -> (f32, f32, f32, usize) {
     let unit = bar.h / 48.0;
-    let count = if desk.buttons.is_empty() { UNKNOWN_BUTTONS } else { desk.buttons.len() };
+    let count = SKELETON_BUTTONS;
     let all = |size: f32, gap: f32| count as f32 * (size + gap) - gap;
     let (mut size, mut gap) = (bar.h * 0.46, bar.h * 0.46 * 0.72);
     let room = bar.w - 2.0 * (TRAY + 30.0) * unit;
     let fit = (room.max(bar.w * 0.3) / all(size, gap)).min(1.0);
     (size, gap) = (size * fit, gap * fit);
     let total = all(size, gap);
-    let along = match (desk.buttons.first(), desk.buttons.last()) {
-        (Some(first), Some(last)) => first.x / (desk.bar_wide - (last.x + last.w - first.x)).max(1.0),
-        _ => 0.5,
-    };
-    let (least, most) = (bar.x + 14.0 * unit, bar.right() - total - 14.0 * unit);
-    let left = least + along.clamp(0.0, 1.0) * (most - least).max(0.0);
+    let left = bar.x + (bar.w - total) / 2.0;
     (left, size, gap, count)
 }
 
@@ -286,7 +281,7 @@ fn bar_shapes(tb: &TaskbarSettings, bar: Rect, desk: &RealDesk) -> (Vec<Rect>, f
     let (side, top) = (frame.side as f32 * unit, bar.y + frame.top as f32 * unit);
     let h = bar.h - (frame.top + frame.bottom) as f32 * unit;
     let shapes = if frame.pad > 0 {
-        let (left, size, gap, count) = bar_icons(bar, desk);
+        let (left, size, gap, count) = bar_icons(bar);
         let pad = (frame.pad as f32 + 6.0) * unit;
         let start = (left - pad).max(bar.x);
         let end = (left + count as f32 * (size + gap) - gap + pad).min(bar.right());
@@ -350,12 +345,11 @@ fn taskbar(c: &mut Canvas, screen: Rect, bar_h: f32, v: &View) {
         c.line(bar.x, bar.y, bar.right(), bar.y, LINE_LIT, 1.0);
     }
 
-    let (left, size, gap_between, count) = bar_icons(bar, desk);
+    let (left, size, gap_between, count) = bar_icons(bar);
     let y = bar.y + (bar_h - size) / 2.0;
     for index in 0..count {
         let x = left + index as f32 * (size + gap_between);
-        let button = desk.buttons.get(index);
-        if button.map_or(index == 0, |button| button.start) {
+        if index == 0 {
             let cell = size * 0.45;
             for (dx, dy) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
                 c.fill(
@@ -365,7 +359,7 @@ fn taskbar(c: &mut Canvas, screen: Rect, bar_h: f32, v: &View) {
                 );
             }
         } else {
-            picture(c, Rect::new(x, y, size, size), button.and_then(|button| button.icon.as_ref()));
+            picture(c, Rect::new(x, y, size, size), None);
         }
     }
     let unit = bar_h / 48.0;
@@ -697,24 +691,17 @@ mod tests {
         let screen = Rect::new(0.0, 0.0, 500.0, 400.0);
         let bar_h = true_bar_height(screen, 1920.0);
         assert!(bar_h * NEAR >= 48.0 * LEAST - 0.01);
-        let (left, ..) = bar_icons(Rect::new(0.0, 0.0, screen.w, bar_h), &RealDesk::default());
+        let (left, ..) = bar_icons(Rect::new(0.0, 0.0, screen.w, bar_h));
         assert!((172.0 + 340.0 + 24.0) * bar_h / 48.0 <= left);
     }
 
     #[test]
-    fn icons_stand_where_they_do_on_the_real_taskbar() {
-        use rutova_win::real_desk::BarButton;
-        let button = |x: f32| BarButton { start: x < 20.0, x, w: 44.0, icon: None };
+    fn skeleton_icons_stand_in_the_middle_of_the_taskbar() {
         let bar = Rect::new(10.0, 200.0, 600.0, 40.0);
-        let row = |first: f32, count: usize| (0..count).map(|at| button(first + at as f32 * 44.0)).collect::<Vec<_>>();
-        let mut desk = RealDesk { bar_wide: 1920.0, buttons: row(806.0, 7), ..RealDesk::default() };
-        let (left, size, gap, count) = bar_icons(bar, &desk);
+        let (left, size, gap, count) = bar_icons(bar);
         let end = left + count as f32 * (size + gap) - gap;
-        assert_eq!(count, 7);
         assert!((left - bar.x - (bar.right() - end)).abs() < 0.1);
-        desk.buttons = row(0.0, 24);
-        let (left, size, gap, count) = bar_icons(bar, &desk);
-        assert!(left < bar.x + 14.0 && left + count as f32 * (size + gap) <= bar.right());
+        let mut desk = RealDesk { bar_wide: 1920.0, ..RealDesk::default() };
         desk.tray = Some((0.0, 206.0));
         assert!(tray_on_left(&desk));
         desk.tray = Some((1714.0, 206.0));

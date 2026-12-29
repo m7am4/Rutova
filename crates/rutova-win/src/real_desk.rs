@@ -11,19 +11,18 @@ use std::sync::Arc;
 use std::time::SystemTime;
 use windows::core::{w, IUnknown, Interface, GUID, HRESULT, PCWSTR, PWSTR};
 use windows::core::BOOL;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetSysColor, COLOR_BACKGROUND, HDC, HMONITOR,
 };
 use windows::Win32::Globalization::{GetDateFormatEx, GetLocaleInfoEx, GetTimeFormatEx, DATE_SHORTDATE, LOCALE_ITIME, TIME_NOSECONDS};
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, CLSCTX_INPROC_SERVER,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
     COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::Security::Authentication::Identity::{GetUserNameExW, NameDisplay};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_SZ};
-use windows::Win32::UI::Accessibility::{CUIAutomation8, IUIAutomation, TreeScope_Descendants};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, DesktopWallpaper, FOLDERID_AppsFolder, IDesktopWallpaper, IEnumShellItems, IShellItem,
@@ -35,7 +34,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
 };
 
-const MOST_BUTTONS: usize = 24;
 const MOST_PINS: usize = 16;
 const MOST_GROUPS: usize = 8;
 const MOST_IN_GROUP: usize = 7;
@@ -52,15 +50,6 @@ pub struct Named {
     pub icon: Option<Arc<Still>>,
 }
 
-/// A button on the taskbar; `x` and `w` are counted from its left end, in units of 1/96 inch.
-#[derive(Clone)]
-pub struct BarButton {
-    pub start: bool,
-    pub x: f32,
-    pub w: f32,
-    pub icon: Option<Arc<Still>>,
-}
-
 #[derive(Clone)]
 pub struct Group {
     pub name: &'static str,
@@ -70,7 +59,6 @@ pub struct Group {
 #[derive(Clone, Default)]
 pub struct RealDesk {
     pub bar_wide: f32,
-    pub buttons: Vec<BarButton>,
     /// Clock and small icons, on whichever end they are.
     pub tray: Option<(f32, f32)>,
     /// None when Windows does not say what is pinned.
@@ -289,31 +277,6 @@ fn taskbar(desk: &mut RealDesk) -> Option<()> {
                 desk.tray = Some(place(at));
             }
         }
-        let island: HWND =
-            FindWindowExW(Some(bar), None, w!("Windows.UI.Composition.DesktopWindowContentBridge"), None).ok()?;
-        let automation: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).ok()?;
-        let all = automation
-            .ElementFromHandle(island)
-            .and_then(|root| root.FindAll(TreeScope_Descendants, &automation.CreateTrueCondition()?))
-            .ok()?;
-        for index in 0..all.Length().ok()? {
-            let Ok(element) = all.GetElement(index) else { continue };
-            let id = element.CurrentAutomationId().map(|id| id.to_string()).unwrap_or_default();
-            let start = id == "StartButton";
-            let app = id.strip_prefix("Appid: ").map(str::trim);
-            if !start && app.is_none() {
-                continue;
-            }
-            let (x, w) = place(element.CurrentBoundingRectangle().unwrap_or_default());
-            if w <= 0.0 || desk.buttons.iter().any(|other| (other.x - x).abs() < 4.0) {
-                continue;
-            }
-            desk.buttons.push(BarButton { start, x, w, icon: app.and_then(app_icon) });
-            if desk.buttons.len() >= MOST_BUTTONS {
-                break;
-            }
-        }
-        desk.buttons.sort_by(|a, b| a.x.total_cmp(&b.x));
         Some(())
     }
 }
@@ -664,9 +627,6 @@ mod tests {
         let started = std::time::Instant::now();
         let desk = read();
         println!("in {:?}, bar {} tray {:?}", started.elapsed(), desk.bar_wide, desk.tray);
-        for b in &desk.buttons {
-            println!("{} {:.0} {:.0} icon {}", b.start, b.x, b.w, b.icon.is_some());
-        }
         println!("pins {:?}", desk.pins.as_ref().map(Vec::len));
         println!("user {}", desk.user);
         for group in &desk.groups {

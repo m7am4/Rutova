@@ -233,6 +233,7 @@ fn preloader_worker(shared: Arc<PreloaderShared>) {
 
             let loaded = match kind.as_str() {
                 "image" => preload_image(path, remaining),
+                "gif" if rutova_core::scene::scene_of(path_str).is_some() => None,
                 "gif" => preload_gif(path, remaining),
                 _ => preload_video(path),
             };

@@ -7,6 +7,7 @@ use rutova_core::optimizer::{
 };
 use rutova_core::{Error, Result};
 use rutova_media::capability;
+use rutova_core::scene::{scene_of, SCENE_FPS};
 use rutova_win::fileio::file_facts;
 use rutova_win::imaging;
 use std::path::Path;
@@ -304,6 +305,9 @@ fn decode_frame(
 }
 
 pub fn media_kind_for_path(path: &Path) -> &'static str {
+    if scene_of(&path.to_string_lossy()).is_some() {
+        return "gif";
+    }
     let ext = path
         .extension()
         .and_then(|value| value.to_str())
@@ -326,6 +330,37 @@ pub fn make_preview(video: &Path, image: &Path) -> Result<Json> {
         return Err(Error::new("Choose an existing local media file"));
     }
     let kind = media_kind_for_path(video);
+    if scene_of(&video.to_string_lossy()).is_some() {
+        let _com = ComInit::new()?;
+        let facts = file_facts(video)?;
+        let still = imaging::read_still(video, 1280, 720)?;
+        imaging::save_png_from_bgra(&still.pixels, still.width, still.height, image, 1280, 720)?;
+        let (width, height) = imaging::screen_need(false);
+        let mut result = Json::object();
+        result
+            .set("path", video.to_string_lossy().to_string())
+            .set("poster", image.to_string_lossy().to_string())
+            .set("kind", "gif")
+            .set("width", f64::from(width))
+            .set("height", f64::from(height))
+            .set("fps", f64::from(SCENE_FPS))
+            .set("seconds", 0.0)
+            .set("bytes", facts.size as f64)
+            .set("revision", facts.modified.to_string())
+            .set("codec", "Living")
+            .set("prepared_path", "")
+            .set("prepared_revision", "")
+            .set("profile_candidate", false)
+            .set("compatibility", "Native")
+            .set("compatibility_reason", "")
+            .set("preview_available", true)
+            .set("coded_width", f64::from(width))
+            .set("coded_height", f64::from(height))
+            .set("rate_numerator", f64::from(SCENE_FPS))
+            .set("rate_denominator", 1.0)
+            .set("compatibility_version", 7);
+        return Ok(result);
+    }
     if kind == "gif" {
         let _com = ComInit::new()?;
         let facts = file_facts(video)?;

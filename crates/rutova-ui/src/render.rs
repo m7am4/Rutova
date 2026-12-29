@@ -627,6 +627,23 @@ fn link(c: &mut Canvas, r: Rect, v: &Component, left: f32, name: &str, line: &st
     c.symbol('\u{E8A7}', Rect::new(r.right() - 32.0, r.y, 20.0, r.h), 12.0, mix(QUIET, WHITE, v.hover_t));
 }
 
+/// A living wallpaper to pick.
+pub fn scene_tile(c: &mut Canvas, r: Rect, v: &Component, name: &str) {
+    let radius = tiles::round(r.h);
+    c.fill(r, CARD, radius);
+    if let Some(image) = &v.image {
+        c.image_rounded(image, r, radius);
+    }
+    let strip = Rect::new(r.x + 6.0, r.bottom() - 28.0, r.w - 12.0, 22.0);
+    c.fill_rgba(strip, PURE_BLACK, 0.72, 10.0);
+    c.label(name, strip, 10.0, WHITE, true, true);
+    if v.selected || v.focus {
+        c.border(r, WHITE, if v.selected { 3.0 } else { 1.6 }, radius);
+    } else if v.hover_t > 0.0 {
+        c.border(r, mix(CARD, WHITE, v.hover_t), 1.6, radius);
+    }
+}
+
 pub fn source_row(c: &mut Canvas, r: Rect, v: &Component, source: &WallpaperSource) {
     link(c, r, v, 14.0, source.name, source.subtitle);
 }

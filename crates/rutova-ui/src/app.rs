@@ -6,7 +6,7 @@ use crate::layout::{
     INSPECTOR_CLOSED, SETTINGS_TAB_BASE, WIDGETS_TAB_BASE, INSPECTOR_TAB_BASE, INSPECTOR_TAB_DISPLAY, LIBRARY_TILE_W, PAGE_DESKTOP,
     PLAYLIST_ROW_HEIGHT, UPDATE_BUTTON, UPDATE_CHECK,
     APP_FOLDER, COPIES_FOLDER, SETTINGS_FOLDER,
-    WALLPAPER_SOURCE_BASE, WGT_CATALOG_COLUMNS, WGT_CATALOG_ROW_HEIGHT, ZOOM_IN_BUTTON,
+    SCENE_BASE, WALLPAPER_SOURCE_BASE, WGT_CATALOG_COLUMNS, WGT_CATALOG_ROW_HEIGHT, ZOOM_IN_BUTTON,
     ZOOM_OUT_BUTTON,
 };
 use crate::library::{Library, LIMIT};
@@ -15,6 +15,7 @@ use crate::desktop_preview::{self, Camera};
 use crate::render::{self, Component, DeskSpot, View};
 use crate::tiles::{self, CARD, WHITE};
 use crate::wallpaper_sources::WallpaperSources;
+use rutova_core::scene::{Scene as LiveScene, SCENES, SCENE_ENDING};
 use rutova_core::build;
 use rutova_core::config::{Command, Config, OutputAssignment};
 use rutova_core::json::Json;
@@ -696,6 +697,7 @@ struct App {
     preview_bitmap: Option<Arc<Still>>,
     preview_path: String,
     library_bitmaps: BTreeMap<String, Arc<Still>>,
+    scene_pictures: Vec<Arc<Still>>,
     import_queue: Vec<String>,
     repair_queue: Vec<String>,
     repair_target: String,
@@ -1095,6 +1097,7 @@ impl App {
             preview_bitmap: None,
             preview_path: String::new(),
             library_bitmaps: BTreeMap::new(),
+            scene_pictures: Vec::new(),
             import_queue: Vec::new(),
             repair_queue: Vec::new(),
             repair_target: String::new(),
@@ -1617,6 +1620,10 @@ impl App {
             let widget = self.add(Kind::Button, source.name, WALLPAPER_SOURCE_BASE + index as i32);
             widget.name = source.name.into();
             widget.hint = source.subtitle.into();
+        }
+        for (index, scene) in SCENES.iter().enumerate() {
+            let widget = self.add(Kind::Button, scene.name, SCENE_BASE + index as i32);
+            widget.hint = scene.about.into();
         }
         if let Some(widget) = self.control_mut(FULLSCREEN_COMBO) {
             widget.items = vec![
@@ -2711,8 +2718,7 @@ impl App {
         let desk = &old.desk;
         let grouped = desk.groups.iter().flat_map(|group| &group.apps);
         let named = desk.pins.iter().flatten().chain(grouped).chain(&desk.recent).map(|one| &one.icon);
-        let icons = desk.buttons.iter().map(|button| &button.icon).chain(named);
-        for still in icons.chain([&old.wallpaper]).flatten() {
+        for still in named.chain([&old.wallpaper]).flatten() {
             self.canvas.remove_image(still.id);
         }
         self.clear_widget_previews();
@@ -3193,6 +3199,7 @@ impl App {
 
     fn let_go(&mut self, keep_desk: bool) {
         self.library_bitmaps.clear();
+        self.scene_pictures.clear();
         self.preview_bitmap = None;
         self.thumbnail = None;
         self.preview_path.clear();
@@ -5229,6 +5236,19 @@ impl App {
                 return;
             }
         }
+        if let Some(index) = scene_index(widget.id) {
+            if self.scene_pictures.is_empty() {
+                let picture = |scene: &rutova_core::scene::SceneInfo| {
+                    let (pixels, w, h) = LiveScene::poster(scene.kind, 640, 360);
+                    Arc::new(Still::new(w, h, pixels))
+                };
+                self.scene_pictures = SCENES.iter().map(picture).collect();
+            }
+            component.image = self.scene_pictures.get(index).cloned();
+            component.selected = self.path == self.scene_path(index);
+            render::scene_tile(&mut self.canvas, rect, &component, SCENES[index].name);
+            return;
+        }
         match widget.kind {
             Kind::Slider => {
                 let share = render::slider_share(&component);
@@ -5375,6 +5395,8 @@ impl App {
                                 }
                             } else if kind == "image" {
                                 "Image"
+                            } else if rutova_core::scene::scene_of(&text(entry, "path", "")).is_some() {
+                                "Living"
                             } else if kind == "gif" {
                                 "GIF"
                             } else {
@@ -5857,6 +5879,7 @@ impl Drop for App {
             }
         }
         self.library_bitmaps.clear();
+        self.scene_pictures.clear();
         self.preview_bitmap = None;
         self.thumbnail = None;
         self.brand = None;
@@ -5955,6 +5978,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
 fn after_removal(picked: i32, removed: i32, left: i32) -> i32 {
     let moved = if removed < picked { picked - 1 } else { picked };
     moved.min(left - 1)
+}
+
+fn scene_index(id: i32) -> Option<usize> {
+    usize::try_from(id - SCENE_BASE).ok().filter(|index| *index < SCENES.len())
 }
 
 fn taskbar_is_custom(tb: &TaskbarSettings) -> bool {
@@ -8382,6 +8409,10 @@ impl App {
             }
             return true;
         }
+        if let Some(index) = scene_index(id) {
+            self.add_scene(index);
+            return true;
+        }
         if id == UPDATE_CHECK {
             self.set(UPDATE_CHECK, "Checking…");
             self.spawn_update_check(true);
@@ -9490,6 +9521,36 @@ impl App {
             self.repaint();
             return;
         }
+        self.import(paths);
+    }
+
+    fn scene_path(&self, index: usize) -> String {
+        let file = format!("{}{SCENE_ENDING}", SCENES[index].slug);
+        self.directory.join("Scenes").join(file).to_string_lossy().into_owned()
+    }
+
+    /// Puts a living wallpaper in the library and shows it.
+    fn add_scene(&mut self, index: usize) {
+        let path = self.scene_path(index);
+        if self.library.find(&path).is_none() && self.library.entries.len() >= LIMIT {
+            self.selection_error = "Library limit is 64 items; remove items before adding more".into();
+            self.repaint();
+            return;
+        }
+        if !Path::new(&path).is_file() {
+            let (pixels, w, h) = LiveScene::poster(SCENES[index].kind, 1920, 1080);
+            let made = std::fs::create_dir_all(self.directory.join("Scenes")).is_ok()
+                && imaging::save_png_from_bgra(&pixels, w, h, Path::new(&path), w, h).is_ok();
+            if !made {
+                self.selection_error = "This wallpaper could not be saved. Check that the disk has room.".into();
+                self.repaint();
+                return;
+            }
+        }
+        self.import(vec![path]);
+    }
+
+    fn import(&mut self, paths: Vec<String>) {
         self.import_queue = paths;
         let first = self.import_queue.remove(0);
         self.path = first.clone();
@@ -11571,6 +11632,9 @@ mod wiring_tests {
         for index in 0..WallpaperSources::all.len() as i32 {
             by_id.insert(WALLPAPER_SOURCE_BASE + index, Kind::Button);
         }
+        for index in 0..SCENES.len() as i32 {
+            by_id.insert(SCENE_BASE + index, Kind::Button);
+        }
 
         let handled_buttons: HashSet<i32> = [
             TAB_WALLPAPER,
@@ -11752,6 +11816,7 @@ mod wiring_tests {
         ]
         .into_iter()
         .chain((0..WallpaperSources::all.len() as i32).map(|i| WALLPAPER_SOURCE_BASE + i))
+        .chain((0..SCENES.len() as i32).map(|i| SCENE_BASE + i))
         .chain((layout::SEARCH_ON..=layout::SEARCH_CLEAR).filter(|id| ![603, 611, 612].contains(id)))
         .chain(layout::SCREEN_BASE..layout::SCREEN_BASE + layout::MOST_SCREENS as i32)
         .chain(layout::SCREEN_MODE_BASE..layout::SCREEN_MODE_BASE + 3)
