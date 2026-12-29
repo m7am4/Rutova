@@ -1831,7 +1831,12 @@ impl MediaOwner {
                     break;
                 }
             }
+            let made = self.shared.counters.decoded.load(Ordering::Relaxed);
             self.request_reads();
+            // A picture made here wakes nobody, so the owner looks at it at once.
+            if self.shared.counters.decoded.load(Ordering::Relaxed) != made {
+                expiry_deadline = now_ticks();
+            }
             let domain_count = self.domains.len();
             for index in 0..domain_count {
                 self.begin_empty(index);
@@ -5024,7 +5029,13 @@ impl MediaOwner {
                                 }
                                 let fanout_ok = domain.fanout.as_mut().is_some_and(|f| f.callback(token));
                                 if fanout_ok && domain.producer.timeline.observe(pts, SCENE_STEP).is_ok() {
-                                    if let Ok(due) = domain.producer.timeline.deadline(pts, now_ticks()) {
+                                    let mut due = domain.producer.timeline.deadline(pts, now_ticks());
+                                    if due.as_ref().is_ok_and(|due| now_ticks() - due > SCENE_STEP / 2) {
+                                        // Late: the scene goes on from now instead of chasing the clock.
+                                        domain.producer.timeline.resume();
+                                        due = domain.producer.timeline.deadline(pts, now_ticks());
+                                    }
+                                    if let Ok(due) = due {
                                         if let Some(f) = domain.fanout.as_mut() {
                                             let page = SamplePayload::Bgra { pixels, width: fmt_w, height: fmt_h };
                                             let _ = f.publish(token, page, pts, SCENE_STEP, due);
@@ -5488,6 +5499,47 @@ mod photo_tests {
             let _ = DestroyWindow(window);
         }
         let _ = std::fs::remove_file(small);
+    }
+
+    #[test]
+    #[ignore = "plays living wallpapers in a window that is never shown"]
+    fn live_scenes_keep_their_pace() {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+        let _apartment = MediaApartment::new();
+        let folder = std::env::temp_dir().join(format!("rutova-pace-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        for info in &rutova_core::scene::SCENES {
+            let file = folder.join(format!("{}{}", info.slug, rutova_core::scene::SCENE_ENDING));
+            let (pixels, w, h) = rutova_core::scene::Scene::poster(info.kind, 640, 360);
+            rutova_win::imaging::save_png_from_bgra(&pixels, w, h, &file, w, h).unwrap();
+            let window = unsafe {
+                CreateWindowExW(Default::default(), windows::core::w!("STATIC"), None, WS_POPUP, 0, 0, 1920, 1080, None, None, None, None)
+            }
+            .unwrap();
+            let identity = OutputIdentity { id: 1, incarnation: 1 };
+            let generations = Generations { graphics: 1, media: 1, host: 1, ..Default::default() };
+            let output = Arc::new(OutputRecord::new(identity, generations, 0, Certificate::default()));
+            let mut asset = wallpaper(&file.to_string_lossy(), "fill", false);
+            asset.kind = "gif".into();
+            let binding = Binding { window, output, fit: "fill".into(), expected_adapter: 0, assignment: asset.clone(), effective_rate: 1000 };
+            let mut session = VideoSession::new(window, asset, vec![binding]).unwrap();
+            let presents = |session: &VideoSession| {
+                let shot = session.snapshot(true).to_string();
+                shot.split("\"presents\":").nth(1).unwrap().split([',', '}']).next().unwrap().parse::<u64>().unwrap()
+            };
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            let before = presents(&session);
+            std::thread::sleep(std::time::Duration::from_secs(4));
+            let shown = presents(&session) - before;
+            println!("{}: {shown} pictures in 4 s {}", info.slug, session.error());
+            println!("{}", session.snapshot(true));
+            session.stop();
+            unsafe {
+                let _ = DestroyWindow(window);
+            }
+            assert!(shown > 100, "{}: {shown}", info.slug);
+        }
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]
