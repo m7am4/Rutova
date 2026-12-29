@@ -1,7 +1,7 @@
 //! The Windows desktop on the Desktop page, with what this PC has on it.
 
 use rutova_draw::Canvas;
-use crate::layout::{Rect, DESKTOP_TAB_START_MENU, DESKTOP_TAB_STATS, DESKTOP_TAB_WHEEL};
+use crate::layout::{Rect, DESKTOP_TAB_START_MENU, DESKTOP_TAB_STATS, DESKTOP_TAB_TASKBAR, DESKTOP_TAB_WHEEL};
 use crate::render::View;
 use rutova_core::looks::{bar_frame, start_glass, stats_film, taskbar_glass, PRISM_EDGE};
 use rutova_core::radial::node_angle_rad;
@@ -174,13 +174,18 @@ pub fn draw(c: &mut Canvas, screen: Rect, v: &View, rise: f32) {
     }
     c.clip(screen);
     let whole = v.wheel_open < 0.5 && v.start_rise < 0.5;
-    let top_h = if v.top_bar.enabled && whole { (bar_h * 0.62).max(20.0) } else { 0.0 };
+    let top_h = if v.top_bar.enabled && whole { top_bar_height(screen) } else { 0.0 };
+    // The taskbar goes away while the top bar is there.
+    let below = !v.top_bar.enabled || v.inspector_tab != DESKTOP_TAB_TASKBAR;
+    let bar_room = if below { bar_h } else { 0.0 };
     if v.solid_peek > 0.0 {
-        maximized_window(c, Rect::new(screen.x, screen.y + top_h, screen.w, screen.h - bar_h - top_h), v.solid_peek);
+        maximized_window(c, Rect::new(screen.x, screen.y + top_h, screen.w, screen.h - bar_room - top_h), v.solid_peek);
     }
-    taskbar(c, screen, bar_h, v);
-    if top_h > 0.0 {
-        top_bar(c, Rect::new(screen.x, screen.y, screen.w, top_h), v);
+    if below {
+        taskbar(c, screen, bar_h, v);
+    }
+    if let Some(bar) = v.top_bar_picture.as_ref().filter(|_| top_h > 0.0) {
+        c.image_fit(bar, Rect::new(screen.x, screen.y, screen.w, top_h), "stretch");
     }
     c.unclip();
 }
@@ -198,36 +203,10 @@ fn maximized_window(c: &mut Canvas, area: Rect, shown: f32) {
     }
 }
 
-fn top_bar(c: &mut Canvas, bar: Rect, v: &View) {
-    c.fill_rgba(bar, PURE_BLACK, f32::from(v.taskbar.opacity) / 100.0, 0.0);
-    let unit = bar.h / 28.0;
-    let size = 11.0 * unit;
-    let mut say = |text: &str, x: f32, bold: bool| {
-        let w = c.text_width(text, size, bold) + 2.0;
-        c.label(text, Rect::new(x, bar.y, w, bar.h), size, WHITE, bold, false);
-        w
-    };
-    let mut x = bar.x + 40.0 * unit;
-    x += say("Rutova", x, true) + 18.0 * unit;
-    if v.top_bar.menus {
-        for name in ["File", "Edit", "View", "Window"] {
-            x += say(name, x, false) + 18.0 * unit;
-        }
-    }
-    let (time, _) = &v.clock;
-    let clock = c.text_width(time, size, true) + 2.0;
-    let mut right = bar.right() - 14.0 * unit - clock;
-    c.label(time, Rect::new(right, bar.y, clock, bar.h), size, WHITE, true, false);
-    if v.top_bar.signs {
-        for sign in ['\u{E9E9}', '\u{E721}', '\u{E767}', '\u{E701}'] {
-            right -= 28.0 * unit;
-            c.symbol(sign, Rect::new(right, bar.y, 24.0 * unit, bar.h), 12.0 * unit, WHITE);
-        }
-    }
-    for (step, light) in [(0.0, 0.45), (2.6, 0.7), (5.2, 1.0)] {
-        let place = Rect::new(bar.x + (19.2 - step) * unit, bar.y + (7.0 + step) * unit, 9.0 * unit, 9.0 * unit);
-        c.fill_rgba(place, WHITE, light, 2.6 * unit);
-    }
+/// Height of the top bar in the preview, on the same measure as the taskbar.
+pub fn top_bar_height(screen: Rect) -> f32 {
+    // Wide enough for everything that the real one shows.
+    (bar_height(screen) * 0.62).min(screen.w * 28.0 / 900.0).max(14.0)
 }
 
 /// Tiles of the app wheel in the middle of `area`, as large as they fit.

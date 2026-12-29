@@ -2015,6 +2015,8 @@ impl Panel {
                 QS_ALLINPUT,
             );
             if !handles.is_empty() && woke == WAIT_OBJECT_0 {
+                // The runtime ended. If it had no time to clean up, the taskbar is still away.
+                rutova_win::taskbar_away::bring_back();
                 return;
             }
             let mut message = MSG::default();

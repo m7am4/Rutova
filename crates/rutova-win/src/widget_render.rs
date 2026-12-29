@@ -112,6 +112,24 @@ impl WidgetDib {
         }
     }
 
+    fn points(&mut self) -> &mut [u8] {
+        let len = self.width as usize * self.height as usize * 4;
+        unsafe { std::slice::from_raw_parts_mut(self.bits, len) }
+    }
+
+    /// Copies a part that is `w` points wide and as tall as the picture.
+    pub(crate) fn columns(&mut self, x: i32, w: i32) -> Vec<u8> {
+        let (stride, x, w) = (self.width as usize * 4, x as usize * 4, w as usize * 4);
+        self.points().chunks_exact(stride).flat_map(|row| row[x..x + w].iter().copied()).collect()
+    }
+
+    pub(crate) fn put_columns(&mut self, x: i32, w: i32, part: &[u8]) {
+        let (stride, x, w) = (self.width as usize * 4, x as usize * 4, w as usize * 4);
+        for (row, from) in self.points().chunks_exact_mut(stride).zip(part.chunks_exact(w)) {
+            row[x..x + w].copy_from_slice(from);
+        }
+    }
+
     pub fn copy_bgra(&self) -> Vec<u8> {
         let len = (self.width as usize) * (self.height as usize) * 4;
         unsafe { std::slice::from_raw_parts(self.bits, len) }.to_vec()

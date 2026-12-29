@@ -627,6 +627,7 @@ struct App {
     peek: Option<(Peek, Instant)>,
     top_bar: TopBarSettings,
     applied_top_bar: TopBarSettings,
+    top_bar_picture: Option<(String, Arc<Still>)>,
     applied_start_menu: StartMenuSettings,
     desktop_error: String,
     system_dpi: u32,
@@ -1029,6 +1030,7 @@ impl App {
             peek: None,
             top_bar: TopBarSettings::default(),
             applied_top_bar: TopBarSettings::default(),
+            top_bar_picture: None,
             applied_start_menu: StartMenuSettings::default(),
             desktop_error: String::new(),
             system_dpi: 96,
@@ -2552,6 +2554,27 @@ impl App {
         ((self.motion.at((0, 0, Part::Slide), wide) - wide) * scale).round() / scale
     }
 
+    /// Draws the top bar again when it would look different.
+    fn picture_top_bar(&mut self) {
+        let wanted = self.page == PAGE_DESKTOP && self.desktop_tab == DESKTOP_TAB_TASKBAR && self.top_bar.enabled;
+        let (unit, wide) = (desktop_preview::top_bar_height(self.scene.preview) / 28.0, self.scene.preview.w);
+        if !wanted || wide < 10.0 {
+            return;
+        }
+        let seconds = self.taskbar.clock_seconds;
+        let mut set = self.top_bar.clone();
+        set.darkness = self.taskbar.opacity;
+        let scale = unit * self.dpi as f32 / 96.0;
+        let key = format!("{set:?} {seconds} {wide} {scale} {:?}", rutova_win::real_desk::clock(seconds));
+        if self.top_bar_picture.as_ref().is_some_and(|(old, _)| *old == key) {
+            return;
+        }
+        let Some(new) = rutova_win::top_bar::picture(wide / unit, scale, &set, "Rutova", seconds) else { return };
+        if let Some((_, old)) = self.top_bar_picture.replace((key, Arc::new(new))) {
+            self.canvas.remove_image(old.id);
+        }
+    }
+
     /// Moves the view of the Desktop page towards the part its tab is about.
     fn follow_with_camera(&mut self, view: &mut View) {
         let window = (self.scene.stage.w, self.scene.stage.h);
@@ -3884,7 +3907,9 @@ impl App {
         if let Some(widget) = self.control_mut(CLEAR_NIGHT_WALLPAPER) {
             widget.enabled = available && has_night;
         }
-        let tb_on = self.taskbar.enabled;
+        // The top bar takes the place of the taskbar, so its looks have nothing to change.
+        let away = self.top_bar.enabled;
+        let tb_on = self.taskbar.enabled && !away;
         let tb_clear = self.taskbar.style == "clear";
         let tb_float = self.taskbar.floating;
         for i in 0..UI_TASKBAR_STYLES.len() as i32 {
@@ -3902,11 +3927,17 @@ impl App {
         }
         for id in [CHK_TB_SECONDS, CHK_TB_MIDDLE] {
             if let Some(widget) = self.control_mut(id) {
-                widget.enabled = available && rutova_win::session::windows_build() >= 22000;
+                let used = id == CHK_TB_SECONDS || !away;
+                widget.enabled = available && used && rutova_win::session::windows_build() >= 22000;
             }
         }
         if let Some(widget) = self.control_mut(SLD_TB_OPACITY) {
-            widget.enabled = available && tb_on;
+            widget.enabled = available && (tb_on || away);
+        }
+        for id in [CHK_TB_ENABLED, TASKBAR_CUSTOM] {
+            if let Some(widget) = self.control_mut(id) {
+                widget.enabled = available && !away;
+            }
         }
         if let Some(widget) = self.control_mut(SLD_TB_RADIUS) {
             widget.enabled = available && tb_on && (tb_float || !tb_clear);
@@ -5160,6 +5191,7 @@ impl App {
         view.taskbar = self.taskbar.clone();
         view.taskbar_hud = self.taskbar_hud.clone();
         view.top_bar = self.top_bar.clone();
+        view.top_bar_picture = self.top_bar_picture.as_ref().map(|(_, still)| Arc::clone(still));
         view.start_menu = self.start_menu.clone();
         view.start_menu.enabled &= start_menu_supported();
         if self.page == PAGE_DESKTOP {
@@ -5689,6 +5721,7 @@ impl App {
             self.canvas.clip_pixels(dirty);
             self.motion.begin_paint();
             let mut scene = self.scene.clone();
+            self.picture_top_bar();
             let mut view = self.view();
             view.stage_w = scene.stage.w;
             if self.page == PAGE_DESKTOP {

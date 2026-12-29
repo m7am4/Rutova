@@ -57,6 +57,8 @@ pub struct View {
     /// A maximized window, and an app closing, shown for a moment.
     pub solid_peek: f32,
     pub close_peek: f32,
+    /// Drawn by the same code as the real one.
+    pub top_bar_picture: Option<Arc<Still>>,
     pub top_bar: rutova_core::top_bar::TopBarSettings,
     pub desk_colour: Option<u32>,
     pub clock: (String, String),
@@ -134,6 +136,7 @@ impl Default for View {
             seen: Arc::default(),
             solid_peek: 0.0,
             close_peek: 0.0,
+            top_bar_picture: None,
             top_bar: Default::default(),
             desk_colour: None,
             clock: ("10:24".into(), String::new()),

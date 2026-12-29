@@ -42,10 +42,12 @@ const HEIGHT: f32 = 28.0;
 const NEW_SETTINGS: u32 = WM_APP + 1;
 const SHELL_SAYS: u32 = WM_APP + 2;
 const FRONT_CHANGED: u32 = WM_APP + 3;
+const TASKBAR_CAME: u32 = WM_APP + 4;
 const TIMER_CLOCK: usize = 1;
 const TIMER_MENU: usize = 2;
 const TIMER_LAYOUT: usize = 3;
 const TIMER_REST: usize = 4;
+const TIMER_SECOND: usize = 5;
 const REST_AFTER_MS: u32 = 2_500;
 const WHITE: u32 = 0xFFFFFF;
 
@@ -131,6 +133,15 @@ struct Bar {
     zones: Vec<(Span, Zone)>,
     hover: Option<Zone>,
     covered: bool,
+    face: Option<Face>,
+}
+
+/// The drawn bar and its ten digits, so a new second needs no drawing.
+struct Face {
+    dib: WidgetDib,
+    places: [i32; 2],
+    wide: i32,
+    digits: Vec<[Vec<u8>; 2]>,
 }
 
 struct Popup {
@@ -160,6 +171,9 @@ struct State {
     /// None while the desktop is in front.
     front: Option<Front>,
     explorer_back: u32,
+    /// The Windows taskbar is hidden; the menu can show it for a while.
+    taskbar_away: bool,
+    taskbar_hook: Option<HWINEVENTHOOK>,
 }
 
 thread_local! {
@@ -197,6 +211,8 @@ fn run(settings: Arc<Mutex<TopBarSettings>>, say: std::sync::mpsc::Sender<u32>) 
             popup: None,
             front: None,
             explorer_back: RegisterWindowMessageW(w!("TaskbarCreated")),
+            taskbar_away: true,
+            taskbar_hook: None,
         };
         STATE.with(|place| *place.borrow_mut() = Some(state));
         with(|state| {
@@ -224,8 +240,10 @@ fn run(settings: Arc<Mutex<TopBarSettings>>, say: std::sync::mpsc::Sender<u32>) 
         }
         with(|state| {
             state.close_menu();
+            state.watch_taskbar(false);
             state.remove_bars();
         });
+        crate::taskbar_away::bring_back();
         STATE.with(|place| *place.borrow_mut() = None);
         crate::d2d_shared::release_target();
     }
@@ -235,6 +253,15 @@ unsafe extern "system" fn front_changed(_: HWINEVENTHOOK, _: u32, window: HWND, 
     let bar = with(|state| state.bars.first().map(|bar| bar.window)).flatten();
     if let Some(bar) = bar {
         let _ = PostMessageW(Some(bar), FRONT_CHANGED, WPARAM(window.0 as usize), LPARAM(0));
+    }
+}
+
+unsafe extern "system" fn taskbar_came(_: HWINEVENTHOOK, _: u32, window: HWND, object: i32, _: i32, _: u32, _: u32) {
+    if object != 0 || !matches!(class_of(window).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+        return;
+    }
+    if let Some(bar) = with(|state| state.bars.first().map(|bar| bar.window)).flatten() {
+        let _ = PostMessageW(Some(bar), TASKBAR_CAME, WPARAM(0), LPARAM(0));
     }
 }
 
@@ -279,6 +306,12 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
                 state.look_for_full_screen();
                 state.draw_bars();
             });
+            return LRESULT(0);
+        }
+        TASKBAR_CAME => {
+            if with(|state| state.taskbar_away) == Some(true) {
+                crate::taskbar_away::send_away();
+            }
             return LRESULT(0);
         }
         SHELL_SAYS => {
@@ -426,8 +459,9 @@ impl State {
             let scale = crate::dpi::dpi_for_monitor(monitor).unwrap_or(96) as f32 / 96.0;
             unsafe { SHAppBarMessage(ABM_NEW, &mut bar_data(window, screen)) };
             let area = take_room(window, screen, (HEIGHT * scale).round() as i32);
-            self.bars.push(Bar { window, scale, area, zones: Vec::new(), hover: None, covered: false });
+            self.bars.push(Bar { window, scale, area, zones: Vec::new(), hover: None, covered: false, face: None });
         }
+        self.watch_taskbar(self.taskbar_away);
         self.look_for_full_screen();
         self.draw_bars();
         for bar in &self.bars {
@@ -439,6 +473,43 @@ impl State {
         self.later(TIMER_CLOCK, until_next_minute());
         // Maximized windows need a moment to make room, and look like full screen until then.
         self.later(TIMER_LAYOUT, 500);
+    }
+
+    /// Hides the Windows taskbar and keeps it hidden, or gives it back.
+    fn watch_taskbar(&mut self, away: bool) {
+        if let Some(hook) = self.taskbar_hook.take() {
+            unsafe {
+                let _ = UnhookWinEvent(hook);
+            }
+        }
+        if !away {
+            crate::taskbar_away::bring_back();
+            return;
+        }
+        let explorer = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.map_or(0, process_of);
+        if explorer != 0 {
+            let (show, flags) = (EVENT_OBJECT_SHOW, WINEVENT_OUTOFCONTEXT);
+            let hook = unsafe { SetWinEventHook(show, show, None, Some(taskbar_came), explorer, 0, flags) };
+            self.taskbar_hook = (!hook.0.is_null()).then_some(hook);
+        }
+        crate::taskbar_away::send_away();
+    }
+
+    /// Puts the new second into the picture that is already drawn.
+    fn next_second(&mut self) {
+        let now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        self.later(TIMER_SECOND, 1_015 - u32::from(now.wMilliseconds).min(999));
+        if now.wSecond == 0 {
+            self.draw_bars();
+            return;
+        }
+        for bar in self.bars.iter_mut().filter(|bar| !bar.covered) {
+            let Some(face) = &mut bar.face else { continue };
+            for (place, digit) in [now.wSecond / 10, now.wSecond % 10].into_iter().enumerate() {
+                face.dib.put_columns(face.places[place], face.wide, &face.digits[usize::from(digit)][place]);
+            }
+            show(bar.window, &face.dib, bar.area.left, bar.area.top);
+        }
     }
 
     /// Something moved the room at the screen's edge.
@@ -487,6 +558,7 @@ impl State {
                 }
                 self.settle();
             }
+            TIMER_SECOND => self.next_second(),
             TIMER_REST => {
                 unsafe {
                     let _ = KillTimer(Some(window), TIMER_REST);
@@ -536,7 +608,8 @@ impl State {
     fn draw_bars(&mut self) {
         self.later(TIMER_REST, REST_AFTER_MS);
         let battery = battery();
-        let clock = clock();
+        let seconds = crate::taskbar_extras::clock_shows_seconds();
+        let clock = clock(seconds.then_some(None));
         let open = self.popup.as_ref().map(|popup| (popup.bar, popup.menu));
         let app = self.front.as_ref().map(|front| shorter(&front.name, 34));
         for bar in &mut self.bars {
@@ -545,13 +618,50 @@ impl State {
             }
             let (w, h) = (bar.area.right - bar.area.left, bar.area.bottom - bar.area.top);
             let Some(dib) = WidgetDib::new(w, h) else { continue };
-            if !self.canvas.begin(&dib, bar.scale) {
+            let lit = open.filter(|(on, _)| *on == bar.window).map(|(_, menu)| Zone::Menu(menu)).or(bar.hover);
+            let wide = w as f32 / bar.scale;
+            let mut draw = |dib: &WidgetDib, clock: &str| {
+                self.canvas.begin(dib, bar.scale).then(|| {
+                    let zones = draw_bar(&mut self.canvas, wide, &self.now, app.as_deref(), clock, battery, lit);
+                    self.canvas.end();
+                    zones
+                })
+            };
+            let Some(zones) = draw(&dib, &clock) else { continue };
+            bar.zones = zones;
+            show(bar.window, &dib, bar.area.left, bar.area.top);
+            bar.face = None;
+            if !seconds {
                 continue;
             }
-            let lit = open.filter(|(on, _)| *on == bar.window).map(|(_, menu)| Zone::Menu(menu)).or(bar.hover);
-            bar.zones = draw_bar(&mut self.canvas, w as f32 / bar.scale, &self.now, app.as_deref(), &clock, battery, lit);
-            self.canvas.end();
-            show(bar.window, &dib, bar.area.left, bar.area.top);
+            let Some(mut sheet) = WidgetDib::new(w, h) else { continue };
+            let texts: Vec<String> = (0..10).map(|digit| self::clock(Some(Some(digit)))).collect();
+            let Some(span) = bar.zones.iter().find(|zone| zone.1 == Zone::Clock).map(|zone| zone.0) else { continue };
+            let mut sheets = Vec::new();
+            for text in &texts {
+                if draw(&sheet, text).is_some() {
+                    sheets.push(sheet.columns(0, w));
+                }
+            }
+            let Some((places, wide)) = second_places(&mut self.canvas, &clock, span, bar.scale, w) else { continue };
+            let digits = sheets
+                .iter()
+                .map(|drawn| {
+                    sheet.put_columns(0, w, drawn);
+                    places.map(|x| sheet.columns(x, wide))
+                })
+                .collect::<Vec<_>>();
+            if digits.len() == 10 {
+                bar.face = Some(Face { dib, places, wide, digits });
+            }
+        }
+        if seconds {
+            let now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+            self.later(TIMER_SECOND, 1_015 - u32::from(now.wMilliseconds).min(999));
+        } else if let Some(bar) = self.bars.first() {
+            unsafe {
+                let _ = KillTimer(Some(bar.window), TIMER_SECOND);
+            }
         }
     }
 
@@ -605,6 +715,11 @@ impl State {
             }
             self.close_menu();
             self.draw_bars();
+            if act == Act::Taskbar {
+                self.taskbar_away = !self.taskbar_away;
+                self.watch_taskbar(self.taskbar_away);
+                return None;
+            }
             return Some((Doing::Act(act), self.front.clone()));
         }
         let bar = self.bars.iter().find(|bar| bar.window == window)?;
@@ -622,7 +737,12 @@ impl State {
         let app = self.front.as_ref().map(|front| shorter(&front.name, 28));
         let Some(bar) = self.bars.iter().find(|bar| bar.window == bar_window) else { return };
         let Some(left) = bar.zones.iter().find(|(_, zone)| *zone == Zone::Menu(menu)).map(|(span, _)| span.left) else { return };
-        let lines = lines(menu, app.as_deref(), &open);
+        let mut lines = lines(menu, app.as_deref(), &open);
+        if !self.taskbar_away {
+            for line in lines.iter_mut().flatten().filter(|line| line.act == Act::Taskbar) {
+                line.text = "Hide Taskbar".into();
+            }
+        }
         let widest = lines
             .iter()
             .flatten()
@@ -711,6 +831,7 @@ impl State {
 // Drawing
 
 const PAD: f32 = 6.0;
+const CLOCK_PAD: f32 = 10.0;
 
 fn line_height(line: &Option<Line>) -> f32 {
     if line.is_some() { 28.0 } else { 9.0 }
@@ -766,8 +887,9 @@ fn draw_bar(
         }
     };
 
-    let clock_wide = c.text_width(clock, 12.5, 2) + 20.0;
     let mut right = wide - 6.0;
+    let (pieces, clock_wide) = clock_pieces(c, clock, right - CLOCK_PAD);
+    let clock_wide = clock_wide + 2.0 * CLOCK_PAD;
     let mut place = |zone: Zone, w: f32, zones: &mut Vec<(Span, Zone)>| {
         let span = Span { left: right - w, right };
         right -= w;
@@ -776,7 +898,9 @@ fn draw_bar(
     };
     let span = place(Zone::Clock, clock_wide, &mut zones);
     glow(c, span, Zone::Clock);
-    text(c, clock, span, 12.5, 2);
+    for (said, at) in &pieces {
+        text(c, said, *at, 12.5, 2);
+    }
     if set.signs {
         for (zone, sign) in
             [(Zone::Controls, '\u{E9E9}'), (Zone::Search, '\u{E721}'), (Zone::Sound, '\u{E767}'), (Zone::Network, '\u{E701}')]
@@ -872,18 +996,74 @@ fn until_next_minute() -> u32 {
     (60 - u32::from(now.wSecond).min(59)) * 1000 - u32::from(now.wMilliseconds).min(999) + 60
 }
 
-/// "Tue Dec 30  11:42 PM"
-fn clock() -> String {
+/// The pieces of the clock and where each one stands. The digits of the seconds have places of
+/// their own, because a 1 is narrower than a 0 and the clock would tremble.
+fn clock_pieces(c: &mut PremulWidgetCanvas, clock: &str, right: f32) -> (Vec<(String, Span)>, f32) {
+    let seconds = clock.matches(':').count() == 2;
+    let cut = if seconds { clock.rfind(':').unwrap_or(0) + 1 } else { clock.len() };
+    let (before, rest) = clock.split_at(cut);
+    let mut texts = vec![(before.to_string(), c.text_width(before, 12.5, 2))];
+    if seconds {
+        let digit = (0..10).map(|digit| c.text_width(&digit.to_string(), 12.5, 2)).fold(0.0, f32::max);
+        texts.extend(rest[..2].chars().map(|one| (one.to_string(), digit)));
+        texts.push((rest[2..].to_string(), c.text_width(&rest[2..], 12.5, 2)));
+    }
+    let wide: f32 = texts.iter().map(|text| text.1).sum();
+    let mut left = right - wide;
+    let mut pieces = Vec::new();
+    for (text, w) in texts {
+        pieces.push((text, Span { left, right: left + w }));
+        left += w;
+    }
+    (pieces, wide)
+}
+
+/// Where the two digits of the seconds are in the drawn bar, and how wide one is.
+fn second_places(c: &mut PremulWidgetCanvas, clock: &str, span: Span, scale: f32, most: i32) -> Option<([i32; 2], i32)> {
+    let (pieces, _) = clock_pieces(c, clock, span.right - CLOCK_PAD);
+    let x = |index: usize| pieces.get(index).map(|piece| (piece.1.left * scale).round() as i32);
+    let (first, second, end) = (x(1)?, x(2)?, x(3)?);
+    let wide = (second - first).min(end - second);
+    (wide > 0 && first >= 0 && end <= most).then_some(([first, second], wide))
+}
+
+/// The bar as it looks on a screen, for the preview in the app.
+pub fn picture(wide: f32, scale: f32, set: &TopBarSettings, app: &str, seconds: bool) -> Option<crate::imaging::Still> {
+    let (w, h) = ((wide * scale).round() as i32, (HEIGHT * scale).round() as i32);
+    let dib = WidgetDib::new(w, h)?;
+    let mut canvas = PremulWidgetCanvas::new();
+    canvas.begin(&dib, scale).then_some(())?;
+    draw_bar(&mut canvas, wide, set, Some(app), &clock(seconds.then_some(None)), battery(), None);
+    canvas.end();
+    Some(crate::imaging::Still::new_premultiplied(w as u32, h as u32, dib.copy_bgra()))
+}
+
+/// "Tue Dec 30  11:42 PM", with seconds when asked. `Some(Some(4))` writes 44 as the seconds.
+fn clock(seconds: Option<Option<u16>>) -> String {
     let (mut day, mut time) = ([0u16; 40], [0u16; 40]);
-    let form = if crate::real_desk::counts_to_12() { w!("h:mm tt") } else { w!("HH:mm") };
+    let form = match (crate::real_desk::counts_to_12(), seconds.is_some()) {
+        (true, false) => w!("h:mm tt"),
+        (true, true) => w!("h:mm:ss tt"),
+        (false, false) => w!("HH:mm"),
+        (false, true) => w!("HH:mm:ss"),
+    };
+    let mut now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    if let Some(Some(digit)) = seconds {
+        // Sixty and more is not a time, so high digits stand at the end only.
+        now.wSecond = digit;
+    }
     let (d, t) = unsafe {
         (
-            GetDateFormatEx(w!("en-US"), ENUM_DATE_FORMATS_FLAGS(0), None, w!("ddd MMM d"), Some(&mut day), PCWSTR::null()),
-            GetTimeFormatEx(w!("en-US"), TIME_FORMAT_FLAGS(0), None, form, Some(&mut time)),
+            GetDateFormatEx(w!("en-US"), ENUM_DATE_FORMATS_FLAGS(0), Some(&now), w!("ddd MMM d"), Some(&mut day), PCWSTR::null()),
+            GetTimeFormatEx(w!("en-US"), TIME_FORMAT_FLAGS(0), Some(&now), form, Some(&mut time)),
         )
     };
     let said = |text: &[u16], length: i32| String::from_utf16_lossy(&text[..(length - 1).max(0) as usize]);
-    format!("{}   {}", said(&day, d), said(&time, t))
+    let mut time = said(&time, t);
+    if let (Some(Some(digit)), Some(at)) = (seconds, time.rfind(':')) {
+        time.replace_range(at + 1..at + 3, &format!("{digit}{digit}"));
+    }
+    format!("{}   {time}", said(&day, d))
 }
 
 /// How full it is and whether it charges. None on a PC without a battery.
@@ -982,6 +1162,7 @@ fn seen_in_front(window: HWND) -> Seen {
     } else {
         program_of(process).map(|program| match program.rsplit('\\').next() {
             Some(file) if file.eq_ignore_ascii_case("explorer.exe") => "Files".into(),
+            Some(file) if file.to_lowercase().starts_with("rutova") => "Rutova".into(),
             file => described(&program).unwrap_or_else(|| file.unwrap_or("App").trim_end_matches(".exe").to_string()),
         })
     };
@@ -1084,6 +1265,7 @@ fn perform(doing: Doing, front: Option<Front>) {
             }
             Act::Open(what) => open(what, ""),
             Act::Rutova => open_rutova(),
+            Act::Taskbar => {}
             Act::TaskManager => open("taskmgr.exe", ""),
             Act::Sleep => {
                 std::thread::spawn(|| {
@@ -1177,6 +1359,32 @@ mod tests {
     }
 
     #[test]
+    fn a_second_put_into_the_picture_looks_like_a_drawn_one() {
+        let _com = crate::real_desk::Com::start();
+        let mut c = PremulWidgetCanvas::new();
+        for scale in [1.0f32, 1.25, 1.5] {
+            let (w, h) = ((1000.0 * scale) as i32, (HEIGHT * scale) as i32);
+            let text = |two: &str| format!("Wed Dec 30   2:00:{two} AM");
+            let mut draw = |two: &str| {
+                let dib = WidgetDib::new(w, h).unwrap();
+                assert!(c.begin(&dib, scale));
+                let zones = draw_bar(&mut c, 1000.0, &TopBarSettings::default(), Some("Notes"), &text(two), None, None);
+                c.end();
+                (dib, zones)
+            };
+            let (mut shown, zones) = draw("11");
+            let (mut fours, mut sevens, whole) = (draw("44").0, draw("77").0, draw("47").0);
+            let span = zones.iter().find(|zone| zone.1 == Zone::Clock).unwrap().0;
+            let (places, wide) = second_places(&mut c, &text("11"), span, scale, w).unwrap();
+            let (tens, ones) = (fours.columns(places[0], wide), sevens.columns(places[1], wide));
+            shown.put_columns(places[0], wide, &tens);
+            shown.put_columns(places[1], wide, &ones);
+            let off = shown.copy_bgra().iter().zip(&whole.copy_bgra()).filter(|(a, b)| a.abs_diff(**b) > 40).count();
+            assert!(off < 12, "{scale}: {off}");
+        }
+    }
+
+    #[test]
     fn the_line_under_the_mouse_is_found() {
         let all = lines(Menu::App, Some("Notes"), &[]);
         assert_eq!(line_at(&all, PAD + 1.0), Some(0));
@@ -1187,6 +1395,8 @@ mod tests {
 
     #[test]
     fn the_clock_waits_for_the_next_minute() {
-        assert!((1..=60_060).contains(&until_next_minute()) && !clock().is_empty());
+        assert!((1..=60_060).contains(&until_next_minute()) && !clock(None).is_empty());
+        let (plain, nines) = (clock(Some(None)), clock(Some(Some(9))));
+        assert!(nines.contains(":99") && plain.matches(':').count() == 2 && nines.len() == plain.len());
     }
 }

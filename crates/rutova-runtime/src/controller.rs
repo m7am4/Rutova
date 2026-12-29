@@ -645,6 +645,7 @@ impl Controller {
                 self.widgets_settings = parsed;
             }
         }
+        rutova_win::taskbar_away::bring_back();
         let bar_path = self.directory.join("top-bar.json");
         if let Ok(parsed) =
             fileio::read_json(&bar_path, fileio::MESSAGE_LIMIT).and_then(|value| TopBarSettings::parse(&value))
