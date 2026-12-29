@@ -40,7 +40,7 @@ The installer isn't signed, so Windows may show a warning before it opens.
 
 ## First steps
 
-1. On **Wallpaper**, press **Add** and pick a video, GIF or picture.
+1. On **Wallpaper**, press **Add** and pick a video, GIF or picture. Or pick one of the living wallpapers, drawn from text signs, that answer your mouse.
 2. Press **Apply**.
 3. Go to **Desktop**, try a taskbar style in the preview, and press **Apply to desktop** if you like it.
 4. Add a clock or the weather from **Widgets**, then press **Apply to desktop**.
@@ -52,7 +52,7 @@ The installer isn't signed, so Windows may show a warning before it opens.
     <td width="50%"><img src="docs/images/app-desktop.png" alt="Desktop page with taskbar styles shown on your own wallpaper" width="100%" /></td>
     <td width="50%" valign="top">
       <h3>Taskbar</h3>
-      Five styles (Clear, Pill, Islands, Shelf and Prism) or your own mix, shown on your own wallpaper before you pick one. Add live CPU, memory, graphics, network and disk numbers, seconds on the clock, and close apps with a middle click on their icon.
+      Five styles (Clear, Pill, Islands, Shelf and Prism) or your own mix, shown on your own wallpaper before you pick one. Add live CPU, memory, graphics, network and disk numbers, seconds on the clock, and close apps with a middle click on their icon. Or add a top bar with menus, icons and a clock, like on a Mac.
     </td>
   </tr>
   <tr>
