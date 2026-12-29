@@ -2084,14 +2084,13 @@ impl Controller {
                 || target.assignment.settings != assignment.settings;
             if changed {
                 let asset = target_asset(&self.config, &assignment);
-                let preloaded = self.preloader.take(&assignment.path);
+                let _ = self.preloader.take(&assignment.path);
                 requests.push(MediaSwapRequest {
                     output: target.media.identity,
                     assignment: asset,
                     fit: assignment.fit.clone(),
                     effective_rate: assignment.settings.effective_rate(conserving),
                     transition_ms,
-                    preloaded,
                 });
             }
             updated_assignments.push((idx, assignment));
@@ -2163,7 +2162,6 @@ impl Controller {
                 fit: target.assignment.fit.clone(),
                 effective_rate: target.assignment.settings.effective_rate(conserving),
                 transition_ms,
-                preloaded: None,
             });
             changed.push(index);
         }

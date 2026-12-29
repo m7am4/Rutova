@@ -40,7 +40,7 @@ The installer isn't signed, so Windows may show a warning before it opens.
 
 ## First steps
 
-1. On **Wallpaper**, press **Add** and pick a video, GIF or picture. Or pick one of the living wallpapers, drawn from text signs, that answer your mouse.
+1. On **Wallpaper**, press **Add** and pick a video, GIF or picture.
 2. Press **Apply**.
 3. Go to **Desktop**, try a taskbar style in the preview, and press **Apply to desktop** if you like it.
 4. Add a clock or the weather from **Widgets**, then press **Apply to desktop**.

@@ -54,6 +54,9 @@ pub struct View {
     pub wheel_hover: Option<usize>,
     pub wheel_picked: Option<usize>,
     pub seen: Arc<desktop_preview::Seen>,
+    /// A maximized window, and an app closing, shown for a moment.
+    pub solid_peek: f32,
+    pub close_peek: f32,
     pub top_bar: rutova_core::top_bar::TopBarSettings,
     pub desk_colour: Option<u32>,
     pub clock: (String, String),
@@ -129,6 +132,8 @@ impl Default for View {
             wheel_hover: None,
             wheel_picked: None,
             seen: Arc::default(),
+            solid_peek: 0.0,
+            close_peek: 0.0,
             top_bar: Default::default(),
             desk_colour: None,
             clock: ("10:24".into(), String::new()),
@@ -627,23 +632,6 @@ fn link(c: &mut Canvas, r: Rect, v: &Component, left: f32, name: &str, line: &st
     c.label(name, Rect::new(x, mid - 19.0, w, 19.0), 11.5, WHITE, true, false);
     c.label(line, Rect::new(x, mid, w, 17.0), 9.5, QUIET, false, false);
     c.symbol('\u{E8A7}', Rect::new(r.right() - 32.0, r.y, 20.0, r.h), 12.0, mix(QUIET, WHITE, v.hover_t));
-}
-
-/// A living wallpaper to pick.
-pub fn scene_tile(c: &mut Canvas, r: Rect, v: &Component, name: &str) {
-    let radius = tiles::round(r.h);
-    c.fill(r, CARD, radius);
-    if let Some(image) = &v.image {
-        c.image_rounded(image, r, radius);
-    }
-    let strip = Rect::new(r.x + 6.0, r.bottom() - 25.0, r.w - 12.0, 20.0);
-    c.fill_rgba(strip, PURE_BLACK, 0.72, 10.0);
-    c.label(name, strip, 10.0, WHITE, true, true);
-    if v.selected || v.focus {
-        c.border(r, WHITE, if v.selected { 3.0 } else { 1.6 }, radius);
-    } else if v.hover_t > 0.0 {
-        c.border(r, mix(CARD, WHITE, v.hover_t), 1.6, radius);
-    }
 }
 
 pub fn source_row(c: &mut Canvas, r: Rect, v: &Component, source: &WallpaperSource) {

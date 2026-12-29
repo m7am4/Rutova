@@ -299,6 +299,8 @@ pub(crate) fn create_d3d_device_for_adapter(
         D3D_FEATURE_LEVEL_9_2,
         D3D_FEATURE_LEVEL_9_1,
     ];
+    // One small picture at a time needs no worker threads in the driver, which hold many megabytes.
+    let flags = flags | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
     let try_create = |levels: Option<&[D3D_FEATURE_LEVEL]>| {
         let mut device: Option<ID3D11Device> = None;
         let mut context: Option<ID3D11DeviceContext> = None;

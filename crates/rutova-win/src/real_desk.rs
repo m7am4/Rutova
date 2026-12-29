@@ -15,7 +15,7 @@ use windows::Win32::Foundation::{LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetSysColor, COLOR_BACKGROUND, HDC, HMONITOR,
 };
-use windows::Win32::Globalization::{GetDateFormatEx, GetLocaleInfoEx, GetTimeFormatEx, DATE_SHORTDATE, LOCALE_ITIME, TIME_NOSECONDS};
+use windows::Win32::Globalization::{GetDateFormatEx, GetLocaleInfoEx, GetTimeFormatEx, DATE_SHORTDATE, LOCALE_ITIME, TIME_FORMAT_FLAGS, TIME_NOSECONDS};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
     COINIT_APARTMENTTHREADED,
@@ -70,11 +70,12 @@ pub struct RealDesk {
 }
 
 /// The time and the date as the taskbar writes them.
-pub fn clock() -> (String, String) {
+pub fn clock(seconds: bool) -> (String, String) {
+    let form = if seconds { TIME_FORMAT_FLAGS(0) } else { TIME_NOSECONDS };
     let (mut time, mut date) = ([0u16; 64], [0u16; 64]);
     let (time_len, date_len) = unsafe {
         (
-            GetTimeFormatEx(PCWSTR::null(), TIME_NOSECONDS, None, PCWSTR::null(), Some(&mut time)),
+            GetTimeFormatEx(PCWSTR::null(), form, None, PCWSTR::null(), Some(&mut time)),
             GetDateFormatEx(PCWSTR::null(), DATE_SHORTDATE, None, PCWSTR::null(), Some(&mut date), PCWSTR::null()),
         )
     };

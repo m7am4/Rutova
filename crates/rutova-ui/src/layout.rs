@@ -1,7 +1,6 @@
 //! Pure DIP geometry:
 
 use crate::wallpaper_sources::WallpaperSources;
-use rutova_core::scene::SCENES;
 
 pub use rutova_draw::Rect;
 
@@ -76,7 +75,6 @@ pub const DESKTOP_TAB_TASKBAR: i32 = 0;
 pub const DESKTOP_TAB_START_MENU: i32 = 1;
 pub const DESKTOP_TAB_STATS: i32 = 2;
 pub const DESKTOP_TAB_WHEEL: i32 = 3;
-pub const DESKTOP_TAB_BAR: i32 = 4;
 pub const SETTINGS_TAB_GENERAL: i32 = 0;
 pub const SETTINGS_TAB_PAUSE: i32 = 1;
 pub const SETTINGS_TAB_DAY: i32 = 2;
@@ -85,7 +83,6 @@ pub const SETTINGS_TAB_ABOUT: i32 = 4;
 pub const WIDGETS_TAB_ADD: i32 = 0;
 pub const WIDGETS_TAB_MINE: i32 = 1;
 pub const WALLPAPER_SOURCE_BASE: i32 = 320;
-pub const SCENE_BASE: i32 = 330;
 pub const UPDATE_BUTTON: i32 = 295;
 pub const UPDATE_CHECK: i32 = 297;
 pub const APP_FOLDER: i32 = 292;
@@ -99,14 +96,9 @@ pub const DESKTOP_UNDO_BUTTON: i32 = 561;
 pub const DESKTOP_WHEEL_TAB_BUTTON: i32 = 562;
 pub const ADJUST_BUTTON: i32 = 563;
 pub const RESET_BUTTON: i32 = 564;
-pub const TOP_BAR_TAB: i32 = 566;
 pub const TOP_BAR_ON: i32 = 580;
-pub const TOP_BAR_DARK_LABEL: i32 = 581;
-pub const TOP_BAR_DARK: i32 = 582;
 pub const TOP_BAR_MENUS: i32 = 583;
 pub const TOP_BAR_SIGNS: i32 = 584;
-pub const TOP_BAR_EVERY: i32 = 585;
-pub const TOP_BAR_RESET: i32 = 586;
 pub const SETTINGS_TAB_BASE: i32 = 570;
 pub const WIDGETS_TAB_BASE: i32 = 575;
 pub const TASKBAR_CUSTOM: i32 = 424;
@@ -174,7 +166,7 @@ fn part(width: f32, count: usize, index: usize) -> (f32, f32) {
 
 /// Controls that only carry the text of a slider or drop-down list, which draws it itself.
 fn text_only(id: i32) -> bool {
-    matches!(id, TOP_BAR_DARK_LABEL | 407 | 422 | 438 | 448 | 454 | 457 | 468 | 477 | 530 | 532 | 262 | 225..=229)
+    matches!(id, 407 | 422 | 438 | 448 | 454 | 457 | 468 | 477 | 530 | 532 | 262 | 225..=229)
 }
 
 struct Page {
@@ -438,7 +430,6 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32, screens: &
                 let reset = match inspector_tab {
                     DESKTOP_TAB_START_MENU => 463,
                     DESKTOP_TAB_STATS => 482,
-                    DESKTOP_TAB_BAR => TOP_BAR_RESET,
                     _ => 401,
                 };
                 p.put(reset, Shell, inner.right() - 82.0, foot_y, 82.0, FOOT_H);
@@ -500,15 +491,13 @@ fn adjust(p: &mut Page, w: f32, tab: i32, screens: &[[i32; 4]]) {
             }
             p.row(&[245, 246, 247, 254], pane, 0.0, y, w, 74.0);
             y += 74.0 + GAP;
-            p.card(pane, 0.0, y, w, 148.0);
+            p.card(pane, 0.0, y, w, 94.0);
             let line = Rect::new(PAD, y + 9.0, w - 2.0 * PAD, 20.0);
             p.say(pane, line, "Get more wallpapers", CaptionStyle::Title);
             let ids: Vec<i32> =
                 (0..WallpaperSources::all.len() as i32).map(|index| WALLPAPER_SOURCE_BASE + index).collect();
-            p.row(&ids, pane, 8.0, y + 98.0, w - 16.0, 42.0);
-            let ids: Vec<i32> = (0..SCENES.len() as i32).map(|index| SCENE_BASE + index).collect();
-            p.row(&ids, pane, 8.0, y + 34.0, w - 16.0, 56.0);
-            y + 148.0
+            p.row(&ids, pane, 8.0, y + 36.0, w - 16.0, 50.0);
+            y + 94.0
         }
     };
 }
@@ -516,7 +505,7 @@ fn adjust(p: &mut Page, w: f32, tab: i32, screens: &[[i32; 4]]) {
 /// The options beside the desktop, one tool on each tab.
 fn desktop(p: &mut Page, w: f32, tab: i32) {
     let pane = Pane::Center;
-    p.tabs(&[460, 461, TOP_BAR_TAB, 480, DESKTOP_WHEEL_TAB_BUTTON], pane, 0.0, 0.0, w, TABS_H);
+    p.tabs(&[460, 461, 480, DESKTOP_WHEEL_TAB_BUTTON], pane, 0.0, 0.0, w, TABS_H);
     p.scene.center_height = match tab {
         DESKTOP_TAB_START_MENU => {
             p.row(&[465, 466, 467, START_CUSTOM], pane, 0.0, FIRST, w, 78.0);
@@ -538,12 +527,6 @@ fn desktop(p: &mut Page, w: f32, tab: i32) {
             p.row(&[494, 495, 496], pane, 0.0, FIRST + 342.0, w, 42.0);
             FIRST + 384.0
         }
-        DESKTOP_TAB_BAR => {
-            p.row(&[TOP_BAR_ON, TOP_BAR_MENUS], pane, 0.0, FIRST, w, 78.0);
-            p.row(&[TOP_BAR_SIGNS, TOP_BAR_EVERY], pane, 0.0, FIRST + 86.0, w, 78.0);
-            p.slider((TOP_BAR_DARK_LABEL, TOP_BAR_DARK), pane, 0.0, FIRST + 172.0, w, 42.0);
-            FIRST + 214.0
-        }
         DESKTOP_TAB_WHEEL => {
             let third = part(w, 3, 0).1;
             p.put(430, pane, 0.0, FIRST, third, 84.0);
@@ -560,13 +543,15 @@ fn desktop(p: &mut Page, w: f32, tab: i32) {
             FIRST + 468.0
         }
         _ => {
-            p.row(&[402, 403, 404], pane, 0.0, FIRST, w, 74.0);
-            p.row(&[405, 406, TASKBAR_CUSTOM], pane, 0.0, FIRST + 82.0, w, 74.0);
-            p.slider((407, 408), pane, 0.0, FIRST + 164.0, w, 40.0);
-            p.slider((422, 423), pane, 0.0, FIRST + 212.0, w, 40.0);
-            p.row(&[400, 416, 417], pane, 0.0, FIRST + 260.0, w, 72.0);
-            p.row(&[420, 425, 426], pane, 0.0, FIRST + 340.0, w, 72.0);
-            FIRST + 412.0
+            p.row(&[402, 403, 404], pane, 0.0, FIRST, w, 70.0);
+            p.row(&[405, 406, TASKBAR_CUSTOM], pane, 0.0, FIRST + 77.0, w, 70.0);
+            let (right, half) = part(w, 2, 1);
+            p.slider((407, 408), pane, 0.0, FIRST + 154.0, half, 40.0);
+            p.slider((422, 423), pane, right, FIRST + 154.0, half, 40.0);
+            p.row(&[400, 416, 417], pane, 0.0, FIRST + 201.0, w, 70.0);
+            p.row(&[420, 425, 426], pane, 0.0, FIRST + 278.0, w, 70.0);
+            p.row(&[TOP_BAR_ON, TOP_BAR_MENUS, TOP_BAR_SIGNS], pane, 0.0, FIRST + 355.0, w, 70.0);
+            FIRST + 425.0
         }
     };
 }

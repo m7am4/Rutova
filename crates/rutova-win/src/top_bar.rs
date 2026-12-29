@@ -45,6 +45,8 @@ const FRONT_CHANGED: u32 = WM_APP + 3;
 const TIMER_CLOCK: usize = 1;
 const TIMER_MENU: usize = 2;
 const TIMER_LAYOUT: usize = 3;
+const TIMER_REST: usize = 4;
+const REST_AFTER_MS: u32 = 2_500;
 const WHITE: u32 = 0xFFFFFF;
 
 // What the rest of Rutova uses
@@ -479,6 +481,12 @@ impl State {
                 }
                 self.settle();
             }
+            TIMER_REST => {
+                unsafe {
+                    let _ = KillTimer(Some(window), TIMER_REST);
+                }
+                self.rest();
+            }
             _ => self.watch_menu(),
         }
     }
@@ -508,7 +516,19 @@ impl State {
         }
     }
 
+    /// The bar stands still most of the time, so its drawing tools go until they are needed.
+    fn rest(&mut self) {
+        if self.popup.is_some() || self.bars.iter().any(|bar| bar.hover.is_some()) {
+            self.later(TIMER_REST, REST_AFTER_MS);
+            return;
+        }
+        self.canvas = PremulWidgetCanvas::new();
+        crate::d2d_shared::release_all();
+        crate::process::compact_heap();
+    }
+
     fn draw_bars(&mut self) {
+        self.later(TIMER_REST, REST_AFTER_MS);
         let battery = battery();
         let clock = clock();
         let open = self.popup.as_ref().map(|popup| (popup.bar, popup.menu));

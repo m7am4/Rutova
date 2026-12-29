@@ -173,15 +173,33 @@ pub fn draw(c: &mut Canvas, screen: Rect, v: &View, rise: f32) {
         c.unclip();
     }
     c.clip(screen);
+    let whole = v.wheel_open < 0.5 && v.start_rise < 0.5;
+    let top_h = if v.top_bar.enabled && whole { (bar_h * 0.62).max(20.0) } else { 0.0 };
+    if v.solid_peek > 0.0 {
+        maximized_window(c, Rect::new(screen.x, screen.y + top_h, screen.w, screen.h - bar_h - top_h), v.solid_peek);
+    }
     taskbar(c, screen, bar_h, v);
-    if v.top_bar.enabled {
-        top_bar(c, Rect::new(screen.x, screen.y, screen.w, (bar_h * 0.62).max(20.0)), v);
+    if top_h > 0.0 {
+        top_bar(c, Rect::new(screen.x, screen.y, screen.w, top_h), v);
     }
     c.unclip();
 }
 
+/// Stands for any app that fills the screen.
+fn maximized_window(c: &mut Canvas, area: Rect, shown: f32) {
+    let area = Rect::new(area.x, area.y + (1.0 - shown) * 40.0, area.w, area.h);
+    c.fill_rgba(area, 0x2C2C30, 0.97 * shown, 0.0);
+    c.fill_rgba(Rect::new(area.x, area.y, area.w, 30.0), WHITE, 0.06 * shown, 0.0);
+    for (index, sign) in ['\u{E8BB}', '\u{E923}', '\u{E921}'].into_iter().enumerate() {
+        c.symbol(sign, Rect::new(area.right() - 44.0 * (index as f32 + 1.0), area.y, 44.0, 30.0), 9.0, TEXT);
+    }
+    for (index, wide) in [0.34, 0.52, 0.46, 0.28].into_iter().enumerate() {
+        no_text(c, Rect::new(area.x + 40.0, area.y + 110.0 + index as f32 * 34.0, area.w * wide, 10.0), 0.12 * shown);
+    }
+}
+
 fn top_bar(c: &mut Canvas, bar: Rect, v: &View) {
-    c.fill_rgba(bar, PURE_BLACK, f32::from(v.top_bar.darkness) / 100.0, 0.0);
+    c.fill_rgba(bar, PURE_BLACK, f32::from(v.taskbar.opacity) / 100.0, 0.0);
     let unit = bar.h / 28.0;
     let size = 11.0 * unit;
     let mut say = |text: &str, x: f32, bold: bool| {
@@ -275,6 +293,17 @@ pub fn wheel(c: &mut Canvas, area: Rect, v: &View, open: f32) {
         c.label("Add an app or folder below", Rect::new(cx - 120.0, cy - 16.0, 240.0, 32.0), 11.5, WHITE, false, true);
     } else if !rw.items.is_empty() {
         c.dot(cx, cy, 3.5 * open, WHITE);
+    }
+    if !rw.enabled {
+        c.fill_rgba(Rect::new(area.x - 60.0, area.y - 120.0, area.w + 120.0, area.h + 400.0), PURE_BLACK, 0.66 * open, 0.0);
+        c.label("App wheel is off", Rect::new(cx - 120.0, cy - 16.0, 240.0, 32.0), 13.0, WHITE, true, true);
+    } else if rw.floating_button {
+        // The button at the edge of the screen that opens it.
+        let r = Rect::new(area.right() - 42.0, cy - 21.0, 42.0, 42.0);
+        c.fill_rgba(r, 0x141416, 0.92 * open, 12.0);
+        for (x, y) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+            c.fill_rgba(Rect::new(r.x + 12.0 + x * 10.0, r.y + 12.0 + y * 10.0, 7.5, 7.5), WHITE, open, 2.2);
+        }
     }
 }
 
@@ -380,6 +409,9 @@ fn taskbar(c: &mut Canvas, screen: Rect, bar_h: f32, v: &View) {
         c.line(bar.x, bar.y, bar.right(), bar.y, LINE_LIT, 1.0);
     }
 
+    if v.solid_peek > 0.0 {
+        c.fill_rgba(bar, 0x1C1C1C, v.solid_peek, 0.0);
+    }
     let (left, size, gap_between, count) = bar_icons(bar);
     let y = bar.y + (bar_h - size) / 2.0;
     for index in 0..count {
@@ -394,7 +426,12 @@ fn taskbar(c: &mut Canvas, screen: Rect, bar_h: f32, v: &View) {
                 );
             }
         } else {
-            picture(c, Rect::new(x, y, size, size), None);
+            let place = Rect::new(x, y, size, size);
+            let closing = if index + 1 == count { v.close_peek } else { 0.0 };
+            c.fill_rgba(place, WHITE, 0.17 + 0.6 * closing, place.w * 0.26);
+            if closing > 0.5 {
+                c.symbol('\u{E8BB}', place, size * 0.5, 0x1C1C1C);
+            }
         }
     }
     let unit = bar_h / 48.0;

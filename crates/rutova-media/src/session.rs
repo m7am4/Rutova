@@ -442,66 +442,37 @@ fn read_photo(asset: &Config) -> Result<Photo> {
     Ok(ready_photo(asset, Arc::new(still.pixels), still.width, still.height))
 }
 
-/// A living wallpaper, drawn while it plays.
-struct LiveScene {
-    scene: rutova_core::scene::Scene,
+const SETTLED_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A GIF that is read picture by picture.
+struct MovingPicture {
+    player: rutova_win::imaging::GifPlayer,
     pages: Vec<Arc<Vec<u8>>>,
     pts: i64,
 }
 
-const SCENE_STEP: i64 = 10_000_000 / rutova_core::scene::SCENE_FPS as i64;
-const SCENE_ROUND: i64 = SCENE_STEP * rutova_core::scene::SCENE_FPS as i64 * 60;
-
-impl LiveScene {
-    fn new(kind: rutova_core::scene::SceneKind) -> Self {
-        let (width, height) = rutova_win::imaging::screen_need(false);
-        let less = (2560.0 / f64::from(width.max(height))).min(1.0);
-        let size = |side: u32| (f64::from(side) * less).round() as u32;
-        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |at| at.as_nanos() as u64);
-        Self { scene: rutova_core::scene::Scene::new(kind, size(width), size(height), seed), pages: Vec::new(), pts: 0 }
-    }
-
-    /// The next picture. A page that nobody shows any more is used again.
-    fn next(&mut self) -> Arc<Vec<u8>> {
-        self.scene.step(1.0 / rutova_core::scene::SCENE_FPS as f32, mouse_on_its_screen());
+impl MovingPicture {
+    /// The next picture, how long it stays, and whether it is the last one.
+    /// A page that nobody shows any more is written again.
+    fn next(&mut self) -> Result<(Arc<Vec<u8>>, i64, bool)> {
         let mut page = match self.pages.iter().position(|page| Arc::strong_count(page) == 1) {
             Some(free) => self.pages.swap_remove(free),
             None => Arc::new(Vec::new()),
         };
-        if let Some(pixels) = Arc::get_mut(&mut page) {
-            self.scene.draw(pixels);
-        }
-        if self.pages.len() < 6 {
+        let (delay, last) = match Arc::get_mut(&mut page) {
+            Some(pixels) => self.player.next(pixels)?,
+            None => return Err(Error::new("GIF page")),
+        };
+        if self.pages.len() < 4 {
             self.pages.push(page.clone());
         }
-        page
+        Ok((page, i64::from(delay.max(20)) * 10_000, last))
     }
-}
-
-/// Where the mouse is, as parts of the screen it is on.
-fn mouse_on_its_screen() -> Option<(f32, f32)> {
-    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
-    let mut at = windows::Win32::Foundation::POINT::default();
-    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-    unsafe {
-        windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut at).ok()?;
-        GetMonitorInfoW(MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST), &mut info).as_bool().then_some(())?;
-    }
-    let area = info.rcMonitor;
-    let (wide, tall) = ((area.right - area.left).max(1) as f32, (area.bottom - area.top).max(1) as f32);
-    Some(((at.x - area.left) as f32 / wide, (at.y - area.top) as f32 / tall))
 }
 
 enum DomainMedia {
     Video,
-    Gif {
-        frames: Vec<Arc<Vec<u8>>>,
-        delays_100ns: Vec<i64>,
-        index: usize,
-        pts_cursor: i64,
-        loop_index: usize,
-    },
-    Scene(Box<LiveScene>),
+    Gif(Box<MovingPicture>),
     Image {
         pixels: Option<Arc<Vec<u8>>>,
         width: u32,
@@ -611,7 +582,6 @@ pub struct MediaSwapRequest {
     pub fit: String,
     pub effective_rate: i32,
     pub transition_ms: u32,
-    pub preloaded: Option<crate::preloader::PreloadedAsset>,
 }
 
 struct MediaShared {
@@ -1605,6 +1575,8 @@ struct MediaOwner {
     adaptive: AdaptiveDirective,
     initial_info: bool,
     was_active: bool,
+    /// When memory that only starting needed goes back to Windows.
+    settled_at: Option<std::time::Instant>,
     waits: OwnerWaitSet,
 }
 
@@ -1633,6 +1605,7 @@ impl MediaOwner {
             adaptive,
             initial_info: true,
             was_active: false,
+            settled_at: Some(std::time::Instant::now() + SETTLED_AFTER),
             waits: OwnerWaitSet::new(),
         }
     }
@@ -1722,6 +1695,10 @@ impl MediaOwner {
                 self.shared.snapshot_done.set();
             }
             self.process_samples();
+            if self.settled_at.is_some_and(|at| std::time::Instant::now() >= at) {
+                self.settled_at = None;
+                rutova_win::process::give_back_memory();
+            }
             let mut expiry_deadline = i64::MAX;
             let mut content_deadline = i64::MAX;
             self.probe_occluded_presenters(&mut expiry_deadline);
@@ -2213,7 +2190,6 @@ impl MediaOwner {
         rate: i32,
         media_generation: u64,
         force_sw: bool,
-        preloaded: Option<crate::preloader::PreloadedAsset>,
     ) -> Result<(ProducerState, ProducerFanout<SamplePayload>, bool)> {
         self.next_producer += 1;
         let producer_id = self.next_producer;
@@ -2260,50 +2236,11 @@ impl MediaOwner {
         );
         let facts =
             rutova_win::fileio::file_facts(std::path::Path::new(&asset.path)).unwrap_or_default();
-        let scene = rutova_core::scene::scene_of(&asset.path);
-        let format = if let Some(info) = scene {
-            let live = LiveScene::new(info.kind);
-            let (width, height) = live.scene.size();
-            producer.media = DomainMedia::Scene(Box::new(live));
-            let mut fmt = VideoFormat {
-                width,
-                height,
-                rate: rutova_core::scene::SCENE_FPS,
-                denominator: 1,
-                is_bgra: true,
-                source: windows::Win32::Foundation::RECT { left: 0, top: 0, right: width as i32, bottom: height as i32 },
-                ..Default::default()
-            };
-            fmt.json.set("codec", "Living").set("width", f64::from(width)).set("height", f64::from(height));
-            fmt
-        } else if asset.kind == "gif" {
-            let (frames, delays_100ns, width, height) = match preloaded {
-                Some(crate::preloader::PreloadedAsset::Gif {
-                    frames,
-                    delays_100ns,
-                    width,
-                    height,
-                }) => (frames, delays_100ns, width, height),
-                _ => {
-                    let anim = rutova_win::imaging::decode_gif(std::path::Path::new(&asset.path))?;
-                    let delays_100ns: Vec<i64> = anim
-                        .frames
-                        .iter()
-                        .map(|f| i64::from(f.delay_ms.max(20)) * 10_000)
-                        .collect();
-                    let frames: Vec<Arc<Vec<u8>>> =
-                        anim.frames.into_iter().map(|f| Arc::new(f.pixels)).collect();
-                    (frames, delays_100ns, anim.width, anim.height)
-                }
-            };
-            let frame_count = frames.len();
-            producer.media = DomainMedia::Gif {
-                frames,
-                delays_100ns,
-                index: 0,
-                pts_cursor: 0,
-                loop_index: 0,
-            };
+        let format = if asset.kind == "gif" {
+            let player = rutova_win::imaging::GifPlayer::open(std::path::Path::new(&asset.path))?;
+            let (width, height) = player.size();
+            let frame_count = player.count();
+            producer.media = DomainMedia::Gif(Box::new(MovingPicture { player, pages: Vec::new(), pts: 0 }));
             let mut fmt = VideoFormat {
                 width,
                 height,
@@ -2322,17 +2259,10 @@ impl MediaOwner {
                 .set("codec", "GIF")
                 .set("width", f64::from(width))
                 .set("height", f64::from(height))
-                .set("frames", frame_count as f64);
+                .set("frames", f64::from(frame_count));
             fmt
         } else if asset.kind == "image" {
-            let (pixels, width, height) = match preloaded {
-                Some(crate::preloader::PreloadedAsset::Image {
-                    pixels,
-                    width,
-                    height,
-                }) => ready_photo(asset, pixels, width, height),
-                _ => read_photo(asset)?,
-            };
+            let (pixels, width, height) = read_photo(asset)?;
             producer.media = DomainMedia::Image {
                 pixels: Some(pixels),
                 width,
@@ -2426,7 +2356,6 @@ impl MediaOwner {
             rate,
             binding.output.generations.media,
             force_sw,
-            None,
         )?;
         producer.generations = binding.output.generations;
         native.check_budget()?;
@@ -3107,7 +3036,6 @@ impl MediaOwner {
                 req.effective_rate,
                 media_gen,
                 force_sw,
-                req.preloaded.clone(),
             );
             let (mut producer, fanout, sw_attempted) = match built {
                 Ok(v) => v,
@@ -3120,7 +3048,7 @@ impl MediaOwner {
             producer.generations = self.domains[old_domain_idx].producer.generations;
             build_asset.kind = match producer.media {
                 DomainMedia::Image { .. } => "image".into(),
-                DomainMedia::Gif { .. } | DomainMedia::Scene(_) => "gif".into(),
+                DomainMedia::Gif(_) => "gif".into(),
                 DomainMedia::Video => "video".into(),
             };
             prepared.push(PreparedSwap {
@@ -3236,7 +3164,6 @@ impl MediaOwner {
                         item.req.effective_rate,
                         media_gen,
                         true,
-                        None,
                     ) {
                         Ok((mut sw_prod, sw_fanout, _)) => {
                             sw_prod.generations = item.producer.generations;
@@ -3371,6 +3298,7 @@ impl MediaOwner {
         self.sync_shared_hardware_state();
         self.update_info();
         *self.shared.swap_result.lock().unwrap() = outcome;
+        self.settled_at = Some(std::time::Instant::now() + SETTLED_AFTER);
         self.shared.swap_done.set();
     }
 
@@ -4795,7 +4723,7 @@ impl MediaOwner {
                     .as_ref()
                     .is_some_and(|fanout| fanout.wants_read());
                 let is_video = matches!(domain.producer.media, DomainMedia::Video);
-                let is_gif = matches!(domain.producer.media, DomainMedia::Gif { .. } | DomainMedia::Scene(_));
+                let is_gif = matches!(domain.producer.media, DomainMedia::Gif(_));
                 if (is_video || is_gif)
                     && domain.producer.eos
                     && !domain.producer.source.pending
@@ -4968,77 +4896,24 @@ impl MediaOwner {
                                     }
                                 }
                             }
-                            DomainMedia::Gif {
-                                frames,
-                                delays_100ns,
-                                index: frame_idx,
-                                pts_cursor,
-                                loop_index,
-                            } => {
-                                if !frames.is_empty() {
-                                    let idx = *frame_idx;
-                                    let pixels = frames[idx].clone();
-                                    let delay = delays_100ns[idx].max(200_000);
-                                    let pts = *pts_cursor;
-                                    *pts_cursor = pts.saturating_add(delay);
-                                    *frame_idx += 1;
-                                    if *frame_idx >= frames.len() {
-                                        *frame_idx = 0;
-                                        *pts_cursor = 0;
-                                        *loop_index += 1;
-                                        domain.producer.eos = true;
+                            DomainMedia::Gif(moving) => {
+                                let pts = moving.pts;
+                                let (pixels, delay, last) = match moving.next() {
+                                    Ok(next) => next,
+                                    Err(error) => {
+                                        let reason = capability::describe(&error);
+                                        self.fail_domain(index, &reason, false);
+                                        continue;
                                     }
-                                    let fanout_ok = domain
-                                        .fanout
-                                        .as_mut()
-                                        .is_some_and(|f| f.callback(token));
-                                    if fanout_ok
-                                        && domain.producer.timeline.observe(pts, delay).is_ok()
-                                    {
-                                        if let Ok(due) =
-                                            domain.producer.timeline.deadline(pts, now_ticks())
-                                        {
-                                            if let Some(f) = domain.fanout.as_mut() {
-                                                let _ = f.publish(
-                                                    token,
-                                                    SamplePayload::Bgra {
-                                                        pixels,
-                                                        width: fmt_w,
-                                                        height: fmt_h,
-                                                    },
-                                                    pts,
-                                                    delay,
-                                                    due,
-                                                );
-                                            }
-                                            self.shared
-                                                .counters
-                                                .decoded
-                                                .fetch_add(1, Ordering::Relaxed);
-                                        }
-                                    }
-                                }
-                            }
-                            DomainMedia::Scene(live) => {
-                                let pts = live.pts;
-                                let pixels = live.next();
-                                live.pts += SCENE_STEP;
-                                if live.pts >= SCENE_ROUND {
-                                    live.pts = 0;
-                                    domain.producer.eos = true;
-                                }
+                                };
+                                moving.pts = if last { 0 } else { pts.saturating_add(delay) };
+                                domain.producer.eos |= last;
                                 let fanout_ok = domain.fanout.as_mut().is_some_and(|f| f.callback(token));
-                                if fanout_ok && domain.producer.timeline.observe(pts, SCENE_STEP).is_ok() {
-                                    let mut due = domain.producer.timeline.deadline(pts, now_ticks());
-                                    if due.as_ref().is_ok_and(|due| now_ticks() - due > SCENE_STEP / 2) {
-                                        // Late: the scene goes on from now instead of chasing the clock.
-                                        domain.producer.timeline.resume();
-                                        due = domain.producer.timeline.deadline(pts, now_ticks());
-                                    }
-                                    if let Ok(due) = due {
+                                if fanout_ok && domain.producer.timeline.observe(pts, delay).is_ok() {
+                                    if let Ok(due) = domain.producer.timeline.deadline(pts, now_ticks()) {
                                         if let Some(f) = domain.fanout.as_mut() {
                                             let page = SamplePayload::Bgra { pixels, width: fmt_w, height: fmt_h };
-                                            let _ = f.publish(token, page, pts, SCENE_STEP, due);
+                                            let _ = f.publish(token, page, pts, delay, due);
                                         }
                                         self.shared.counters.decoded.fetch_add(1, Ordering::Relaxed);
                                     }
@@ -5488,7 +5363,6 @@ mod photo_tests {
                     fit: "fill".into(),
                     effective_rate: 1000,
                     transition_ms: 0,
-                    preloaded: None,
                 }])
                 .unwrap();
             println!("swap to {enhance} took {:?}", started.elapsed());
@@ -5502,44 +5376,32 @@ mod photo_tests {
     }
 
     #[test]
-    #[ignore = "plays living wallpapers in a window that is never shown"]
-    fn live_scenes_keep_their_pace() {
-        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+    fn a_gif_is_read_picture_by_picture() {
         let _apartment = MediaApartment::new();
-        let folder = std::env::temp_dir().join(format!("rutova-pace-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
-        for info in &rutova_core::scene::SCENES {
-            let file = folder.join(format!("{}{}", info.slug, rutova_core::scene::SCENE_ENDING));
-            let (pixels, w, h) = rutova_core::scene::Scene::poster(info.kind, 640, 360);
-            rutova_win::imaging::save_png_from_bgra(&pixels, w, h, &file, w, h).unwrap();
-            let window = unsafe {
-                CreateWindowExW(Default::default(), windows::core::w!("STATIC"), None, WS_POPUP, 0, 0, 1920, 1080, None, None, None, None)
-            }
-            .unwrap();
-            let identity = OutputIdentity { id: 1, incarnation: 1 };
-            let generations = Generations { graphics: 1, media: 1, host: 1, ..Default::default() };
-            let output = Arc::new(OutputRecord::new(identity, generations, 0, Certificate::default()));
-            let mut asset = wallpaper(&file.to_string_lossy(), "fill", false);
-            asset.kind = "gif".into();
-            let binding = Binding { window, output, fit: "fill".into(), expected_adapter: 0, assignment: asset.clone(), effective_rate: 1000 };
-            let mut session = VideoSession::new(window, asset, vec![binding]).unwrap();
-            let presents = |session: &VideoSession| {
-                let shot = session.snapshot(true).to_string();
-                shot.split("\"presents\":").nth(1).unwrap().split([',', '}']).next().unwrap().parse::<u64>().unwrap()
-            };
-            std::thread::sleep(std::time::Duration::from_millis(1500));
-            let before = presents(&session);
-            std::thread::sleep(std::time::Duration::from_secs(4));
-            let shown = presents(&session) - before;
-            println!("{}: {shown} pictures in 4 s {}", info.slug, session.error());
-            println!("{}", session.snapshot(true));
-            session.stop();
-            unsafe {
-                let _ = DestroyWindow(window);
-            }
-            assert!(shown > 100, "{}: {shown}", info.slug);
-        }
-        let _ = std::fs::remove_dir_all(&folder);
+        // Two by one points: red then clear, and a second frame that lays green over the right one only.
+        let gif: Vec<u8> = [
+            b"GIF89a".as_slice(),
+            &[2, 0, 1, 0, 0x81, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 9, 9, 9],
+            &[0x21, 0xF9, 4, 0, 5, 0, 0, 0, 0x2C, 0, 0, 0, 0, 2, 0, 1, 0, 0, 2, 2, 0x44, 0x0A, 0],
+            &[0x21, 0xF9, 4, 1, 7, 0, 3, 0, 0x2C, 0, 0, 0, 0, 2, 0, 1, 0, 0, 2, 2, 0x9C, 0x0A, 0, 0x3B],
+        ]
+        .concat();
+        let path = std::env::temp_dir().join(format!("rutova-two-{}.gif", std::process::id()));
+        std::fs::write(&path, gif).unwrap();
+        let mut player = rutova_win::imaging::GifPlayer::open(&path).unwrap();
+        assert_eq!((player.size(), player.count()), ((2, 1), 2));
+        let mut page = Vec::new();
+        let first = player.next(&mut page).unwrap();
+        let start = page.clone();
+        let second = player.next(&mut page).unwrap();
+        assert_eq!((first, second), ((50, false), (70, true)));
+        assert_eq!(start.len(), 8);
+        assert_eq!(page[..4], start[..4]);
+        assert_ne!(page[4..], start[4..]);
+        assert_eq!(player.next(&mut page).unwrap(), (50, false));
+        assert_eq!(page, start);
+        drop(player);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

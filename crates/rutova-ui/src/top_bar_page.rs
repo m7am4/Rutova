@@ -1,7 +1,7 @@
-//! The Top Bar tab of the Desktop page:
+//! The top bar on the Taskbar tab:
 
 use super::*;
-use crate::layout::{TOP_BAR_DARK, TOP_BAR_DARK_LABEL, TOP_BAR_EVERY, TOP_BAR_MENUS, TOP_BAR_ON, TOP_BAR_RESET, TOP_BAR_SIGNS};
+use crate::layout::{TOP_BAR_MENUS, TOP_BAR_ON, TOP_BAR_SIGNS};
 use rutova_core::top_bar::TopBarSettings;
 
 pub(super) fn saved(folder: &Path) -> TopBarSettings {
@@ -39,13 +39,8 @@ impl App {
             (TOP_BAR_ON, set.enabled, "Top bar"),
             (TOP_BAR_MENUS, set.menus, "Menus"),
             (TOP_BAR_SIGNS, set.signs, "Icons"),
-            (TOP_BAR_EVERY, set.every_screen, "Every screen"),
         ] {
             self.set(id, &format!("[{}] {name}", if on { "x" } else { " " }));
-        }
-        self.set(TOP_BAR_DARK_LABEL, &format!("Darkness {}%", set.darkness));
-        if let Some(slider) = self.control_mut(TOP_BAR_DARK) {
-            (slider.low, slider.high, slider.value) = (0, 100, i32::from(set.darkness));
         }
     }
 
@@ -53,11 +48,8 @@ impl App {
         let on = self.top_bar.enabled;
         for (id, usable) in [
             (TOP_BAR_ON, true),
-            (TOP_BAR_RESET, true),
             (TOP_BAR_MENUS, on),
             (TOP_BAR_SIGNS, on),
-            (TOP_BAR_EVERY, on),
-            (TOP_BAR_DARK, on),
         ] {
             if let Some(widget) = self.control_mut(id) {
                 widget.enabled = usable;
@@ -72,12 +64,6 @@ impl App {
             TOP_BAR_ON => set.enabled = !set.enabled,
             TOP_BAR_MENUS => set.menus = !set.menus,
             TOP_BAR_SIGNS => set.signs = !set.signs,
-            TOP_BAR_EVERY => set.every_screen = !set.every_screen,
-            TOP_BAR_RESET => *set = TopBarSettings { enabled: set.enabled, ..Default::default() },
-            TOP_BAR_DARK => {
-                let value = self.control(TOP_BAR_DARK).map_or(0, |slider| slider.value);
-                self.top_bar.darkness = value.clamp(0, 100) as u8;
-            }
             _ => return false,
         }
         self.desktop_changed();

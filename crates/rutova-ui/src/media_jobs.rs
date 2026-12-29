@@ -7,7 +7,6 @@ use rutova_core::optimizer::{
 };
 use rutova_core::{Error, Result};
 use rutova_media::capability;
-use rutova_core::scene::{scene_of, SCENE_FPS};
 use rutova_win::fileio::file_facts;
 use rutova_win::imaging;
 use std::path::Path;
@@ -305,9 +304,6 @@ fn decode_frame(
 }
 
 pub fn media_kind_for_path(path: &Path) -> &'static str {
-    if scene_of(&path.to_string_lossy()).is_some() {
-        return "gif";
-    }
     let ext = path
         .extension()
         .and_then(|value| value.to_str())
@@ -330,37 +326,6 @@ pub fn make_preview(video: &Path, image: &Path) -> Result<Json> {
         return Err(Error::new("Choose an existing local media file"));
     }
     let kind = media_kind_for_path(video);
-    if scene_of(&video.to_string_lossy()).is_some() {
-        let _com = ComInit::new()?;
-        let facts = file_facts(video)?;
-        let still = imaging::read_still(video, 1280, 720)?;
-        imaging::save_png_from_bgra(&still.pixels, still.width, still.height, image, 1280, 720)?;
-        let (width, height) = imaging::screen_need(false);
-        let mut result = Json::object();
-        result
-            .set("path", video.to_string_lossy().to_string())
-            .set("poster", image.to_string_lossy().to_string())
-            .set("kind", "gif")
-            .set("width", f64::from(width))
-            .set("height", f64::from(height))
-            .set("fps", f64::from(SCENE_FPS))
-            .set("seconds", 0.0)
-            .set("bytes", facts.size as f64)
-            .set("revision", facts.modified.to_string())
-            .set("codec", "Living")
-            .set("prepared_path", "")
-            .set("prepared_revision", "")
-            .set("profile_candidate", false)
-            .set("compatibility", "Native")
-            .set("compatibility_reason", "")
-            .set("preview_available", true)
-            .set("coded_width", f64::from(width))
-            .set("coded_height", f64::from(height))
-            .set("rate_numerator", f64::from(SCENE_FPS))
-            .set("rate_denominator", 1.0)
-            .set("compatibility_version", 7);
-        return Ok(result);
-    }
     if kind == "gif" {
         let _com = ComInit::new()?;
         let facts = file_facts(video)?;
@@ -1352,24 +1317,6 @@ mod tests {
 #[cfg(test)]
 mod copy_tests {
     use super::*;
-
-    #[test]
-    fn a_living_wallpaper_is_kept_as_a_picture_and_plays_as_a_moving_one() {
-        let _com = ComInit::new().unwrap();
-        let folder = std::env::temp_dir().join(format!("rutova-scene-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
-        for info in &rutova_core::scene::SCENES {
-            let file = folder.join(format!("{}{}", info.slug, rutova_core::scene::SCENE_ENDING));
-            let (pixels, w, h) = rutova_core::scene::Scene::poster(info.kind, 640, 360);
-            imaging::save_png_from_bgra(&pixels, w, h, &file, w, h).unwrap();
-            imaging::validate_image(&file).unwrap();
-            let poster = folder.join("poster.png");
-            let facts = make_preview(&file, &poster).unwrap();
-            assert_eq!((facts.str_field("kind"), facts.str_field("codec")), (Some("gif"), Some("Living")));
-            assert!(poster.is_file() && media_kind_for_path(&poster) == "image");
-        }
-        let _ = std::fs::remove_dir_all(&folder);
-    }
 
     #[test]
     #[ignore = "makes a copy of RUTOVA_VIDEO at RUTOVA_COPY"]

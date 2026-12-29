@@ -71,9 +71,8 @@ fn face(id: i32) -> Option<Face> {
         425 => ('\u{E823}', "Clock seconds", ""),
         426 => ('\u{E962}', "Middle click", "Closes apps"),
         TOP_BAR_ON => ('\u{E90E}', "Top bar", ""),
-        TOP_BAR_MENUS => ('\u{E700}', "Menus", "File, Edit and more"),
-        TOP_BAR_SIGNS => ('\u{E701}', "Icons", "Wi-Fi, sound and more"),
-        TOP_BAR_EVERY => ('\u{E7F4}', "Every screen", ""),
+        TOP_BAR_MENUS => ('\u{E700}', "Menus", "On the top bar"),
+        TOP_BAR_SIGNS => ('\u{E701}', "Icons", "On the top bar"),
         462 => ('\u{E8A9}', "Start menu", ""),
         473 => ('\u{E823}', "Recommended", ""),
         474 => ('\u{E71D}', "All apps", ""),
@@ -212,7 +211,7 @@ fn page_sign(page: i32) -> char {
 
 pub fn is_tab(id: i32) -> bool {
     (INSPECTOR_TAB_BASE..INSPECTOR_TAB_BASE + 4).contains(&id)
-        || matches!(id, 460 | 461 | 480 | TOP_BAR_TAB | DESKTOP_WHEEL_TAB_BUTTON)
+        || matches!(id, 460 | 461 | 480 | DESKTOP_WHEEL_TAB_BUTTON)
         || (SETTINGS_TAB_BASE..WIDGETS_TAB_BASE + 2).contains(&id)
         || (SEARCH_TAB_BASE..SEARCH_TAB_BASE + 2).contains(&id)
         || (196..=198).contains(&id)

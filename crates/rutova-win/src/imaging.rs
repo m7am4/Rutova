@@ -9,7 +9,7 @@ use windows::core::Interface;
 use windows::Win32::Foundation::GENERIC_READ;
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA,
-    GUID_WICPixelFormat32bppPBGRA, IWICBitmapDecoder, IWICBitmapFrameDecode, IWICBitmapSource,
+    GUID_WICPixelFormat32bppPBGRA, GUID_WICPixelFormat8bppIndexed, IWICBitmapDecoder, IWICBitmapFrameDecode, IWICBitmapSource,
     IWICFormatConverter, IWICImagingFactory, IWICMetadataQueryReader, WICBitmapCacheOnLoad,
     WICBitmapEncoderNoCache, WICBitmapInterpolationModeFant, WICBitmapLockWrite,
     WICBitmapTransformFlipHorizontal, WICBitmapTransformFlipVertical, WICBitmapTransformOptions,
@@ -20,17 +20,6 @@ use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::Variant::{VT_I4, VT_UI1, VT_UI2, VT_UI4};
 use windows::Win32::UI::Shell::SHCreateMemStream;
-
-pub struct GifFrame {
-    pub delay_ms: u32,
-    pub pixels: Vec<u8>,
-}
-
-pub struct GifAnimation {
-    pub width: u32,
-    pub height: u32,
-    pub frames: Vec<GifFrame>,
-}
 
 pub struct GifSummary {
     pub width: u32,
@@ -971,142 +960,165 @@ pub fn inspect_gif_first_frame(path: &Path) -> Result<GifSummary> {
     })
 }
 
-/// Decodes all frames of an animated GIF (capped at 512 frames / 256 MiB) into composited opaque 32bpp BGRA frames ready for D3D/UI display.
-pub fn decode_gif(path: &Path) -> Result<GifAnimation> {
-    const MAX_FRAMES: u32 = 512;
-    const MAX_TOTAL_BYTES: usize = 256 * 1024 * 1024;
-    require(path.is_file(), "GIF file")?;
-    let factory = factory()?;
-    let decoder = open_decoder(&factory, path)?;
-    let frame_count = hr(unsafe { decoder.GetFrameCount() }, "GIF frame count")?;
-    require(frame_count > 0, "GIF has no frames")?;
+/// What happens to a frame's place before the next one comes.
+enum After {
+    Keep,
+    Clear { left: usize, top: usize, wide: usize, tall: usize },
+    Undo(Vec<u8>),
+}
 
-    let mut frame0 = Some(hr(unsafe { decoder.GetFrame(0) }, "GIF frame 0")?);
-    let (mut canvas_w, mut canvas_h) = frame_size(frame0.as_ref().unwrap())?;
-    if let Ok(global_meta) = unsafe { decoder.GetMetadataQueryReader() } {
-        if let (Some(lw), Some(lh)) = (
-            read_metadata_u32(&global_meta, "/logscrdesc/Width"),
-            read_metadata_u32(&global_meta, "/logscrdesc/Height"),
-        ) {
-            if lw > 0 && lh > 0 {
-                canvas_w = canvas_w.max(lw);
-                canvas_h = canvas_h.max(lh);
+/// Plays an animated GIF one picture at a time, so only the current one is in memory.
+pub struct GifPlayer {
+    factory: IWICImagingFactory,
+    decoder: IWICBitmapDecoder,
+    count: u32,
+    next: u32,
+    width: u32,
+    height: u32,
+    canvas: Vec<u8>,
+    raw: Vec<u8>,
+    after: After,
+}
+
+impl GifPlayer {
+    pub fn open(path: &Path) -> Result<Self> {
+        require(path.is_file(), "GIF file")?;
+        let factory = factory()?;
+        let decoder = open_decoder(&factory, path)?;
+        let count = hr(unsafe { decoder.GetFrameCount() }, "GIF frame count")?;
+        require(count > 0, "GIF has no frames")?;
+        let first = hr(unsafe { decoder.GetFrame(0) }, "GIF frame 0")?;
+        let (mut width, mut height) = frame_size(&first)?;
+        if let Ok(global) = unsafe { decoder.GetMetadataQueryReader() } {
+            if let (Some(w), Some(h)) =
+                (read_metadata_u32(&global, "/logscrdesc/Width"), read_metadata_u32(&global, "/logscrdesc/Height"))
+            {
+                if w > 0 && h > 0 {
+                    (width, height) = (width.max(w), height.max(h));
+                }
             }
         }
-    }
-    if canvas_w == 0 || canvas_h == 0 || u64::from(canvas_w) * u64::from(canvas_h) > 7680 * 4320 {
-        return Err(Error::new("GIF canvas dimensions out of range"));
-    }
-
-    let canvas_stride = (canvas_w as usize) * 4;
-    let canvas_bytes = canvas_stride * (canvas_h as usize);
-    let mut canvas = vec![0u8; canvas_bytes];
-    for pixel in canvas.chunks_exact_mut(4) {
-        pixel[3] = 255;
-    }
-
-    let limit = frame_count.min(MAX_FRAMES);
-    let mut frames = Vec::with_capacity(limit as usize);
-    let mut total_bytes = 0usize;
-    let mut raw: Vec<u8> = Vec::new();
-
-    for idx in 0..limit {
-        if total_bytes + canvas_bytes > MAX_TOTAL_BYTES && !frames.is_empty() {
-            break;
+        if width == 0 || height == 0 || u64::from(width) * u64::from(height) > 7680 * 4320 {
+            return Err(Error::new("GIF canvas dimensions out of range"));
         }
-        let frame = if let Some(first) = frame0.take() {
-            first
+        let canvas = vec![0u8; width as usize * height as usize * 4];
+        Ok(Self { factory, decoder, count, next: 0, width, height, canvas, raw: Vec::new(), after: After::Keep })
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    pub fn count(&self) -> u32 {
+        self.count
+    }
+
+    /// Blue, green, red and alpha of each number in a frame, when it is stored that way.
+    fn colours_of(&self, frame: &IWICBitmapFrameDecode) -> Option<[[u8; 4]; 256]> {
+        unsafe {
+            if frame.GetPixelFormat().ok()? != GUID_WICPixelFormat8bppIndexed {
+                return None;
+            }
+            let palette = self.factory.CreatePalette().ok()?;
+            frame.CopyPalette(&palette).ok()?;
+            let mut said = [0u32; 256];
+            let mut count = 0u32;
+            palette.GetColors(&mut said, &mut count).ok()?;
+            Some(said.map(u32::to_le_bytes))
+        }
+    }
+
+    /// Writes the next picture and says how long it stays, in milliseconds, and whether it is the last one.
+    pub fn next(&mut self, out: &mut Vec<u8>) -> Result<(u32, bool)> {
+        let stride = self.width as usize * 4;
+        if self.next == 0 {
+            for pixel in self.canvas.chunks_exact_mut(4) {
+                pixel.copy_from_slice(&[0, 0, 0, 255]);
+            }
         } else {
-            hr(unsafe { decoder.GetFrame(idx) }, "GIF frame")?
-        };
-        let (fw, fh) = frame_size(&frame)?;
-        if fw == 0 || fh == 0 || u64::from(fw) * u64::from(fh) > 7680 * 4320 {
-            continue;
+            match std::mem::replace(&mut self.after, After::Keep) {
+                After::Keep => {}
+                After::Undo(before) => self.canvas = before,
+                After::Clear { left, top, wide, tall } => {
+                    for y in top..top + tall {
+                        let row = &mut self.canvas[y * stride + left * 4..y * stride + (left + wide) * 4];
+                        for pixel in row.chunks_exact_mut(4) {
+                            pixel.copy_from_slice(&[0, 0, 0, 255]);
+                        }
+                    }
+                }
+            }
         }
-        let mut left = 0usize;
-        let mut top = 0usize;
-        let mut delay_ms = 100u32;
-        let mut disposal = 0u32;
+        let frame = hr(unsafe { self.decoder.GetFrame(self.next) }, "GIF frame")?;
+        self.next = (self.next + 1) % self.count;
+        let last = self.next == 0;
+        let (fw, fh) = frame_size(&frame)?;
+        let (mut left, mut top, mut delay, mut disposal) = (0usize, 0usize, 100u32, 0u32);
         if let Ok(meta) = unsafe { frame.GetMetadataQueryReader() } {
             if let Some(d) = read_metadata_u32(&meta, "/grctlext/Delay") {
-                delay_ms = if d == 0 {
-                    100
-                } else {
-                    d.saturating_mul(10).max(20)
-                };
+                delay = if d == 0 { 100 } else { d.saturating_mul(10).max(20) };
             }
             disposal = read_metadata_u32(&meta, "/grctlext/Disposal").unwrap_or(0);
             left = read_metadata_u32(&meta, "/imgdesc/Left").unwrap_or(0) as usize;
             top = read_metadata_u32(&meta, "/imgdesc/Top").unwrap_or(0) as usize;
         }
-        let converter = convert(&factory, &frame)?;
-        let f_stride = (fw as usize) * 4;
-        let needed = f_stride * (fh as usize);
-        if raw.len() < needed {
-            raw.resize(needed, 0);
-        }
-        hr(
-            unsafe { converter.CopyPixels(std::ptr::null(), f_stride as u32, &mut raw[..needed]) },
-            "GIF frame pixels",
-        )?;
-
-        let backup = if disposal == 3 {
-            Some(canvas.clone())
-        } else {
-            None
-        };
-        let max_y = (fh as usize).min((canvas_h as usize).saturating_sub(top));
-        let max_x = (fw as usize).min((canvas_w as usize).saturating_sub(left));
-        for y in 0..max_y {
-            let src_row = &raw[y * f_stride..y * f_stride + max_x * 4];
-            let dst_off = (top + y) * canvas_stride + left * 4;
-            let dst_row = &mut canvas[dst_off..dst_off + max_x * 4];
-            for x in 0..max_x {
-                let s = &src_row[x * 4..x * 4 + 4];
-                let d = &mut dst_row[x * 4..x * 4 + 4];
-                let a = u16::from(s[3]);
-                if a == 255 {
-                    d[0] = s[0];
-                    d[1] = s[1];
-                    d[2] = s[2];
-                    d[3] = 255;
-                } else if a > 0 {
-                    let inv = 255 - a;
-                    d[0] = ((u16::from(s[0]) * a + u16::from(d[0]) * inv) / 255) as u8;
-                    d[1] = ((u16::from(s[1]) * a + u16::from(d[1]) * inv) / 255) as u8;
-                    d[2] = ((u16::from(s[2]) * a + u16::from(d[2]) * inv) / 255) as u8;
-                    d[3] = 255;
+        if fw > 0 && fh > 0 && u64::from(fw) * u64::from(fh) <= 7680 * 4320 {
+            // Numbers of colours take a quarter of the room that colours take.
+            let colours = self.colours_of(&frame);
+            let from_stride = fw as usize * if colours.is_some() { 1 } else { 4 };
+            self.raw.resize(from_stride * fh as usize, 0);
+            let read = match &colours {
+                Some(_) => unsafe { frame.CopyPixels(std::ptr::null(), from_stride as u32, &mut self.raw) },
+                None => {
+                    let converter = convert(&self.factory, &frame)?;
+                    unsafe { converter.CopyPixels(std::ptr::null(), from_stride as u32, &mut self.raw) }
+                }
+            };
+            hr(read, "GIF frame pixels")?;
+            let tall = (fh as usize).min((self.height as usize).saturating_sub(top));
+            let wide = (fw as usize).min((self.width as usize).saturating_sub(left));
+            self.after = match disposal {
+                2 => After::Clear { left, top, wide, tall },
+                3 => After::Undo(self.canvas.clone()),
+                _ => After::Keep,
+            };
+            for y in 0..tall {
+                let from = &self.raw[y * from_stride..(y + 1) * from_stride];
+                let at = (top + y) * stride + left * 4;
+                let row = &mut self.canvas[at..at + wide * 4];
+                match &colours {
+                    Some(colours) => {
+                        for (pixel, number) in row.chunks_exact_mut(4).zip(from) {
+                            let colour = colours[usize::from(*number)];
+                            if colour[3] != 0 {
+                                pixel.copy_from_slice(&colour);
+                            }
+                        }
+                    }
+                    None => lay_over(row, from),
                 }
             }
         }
+        out.clear();
+        out.extend_from_slice(&self.canvas);
+        Ok((delay, last))
+    }
+}
 
-        total_bytes += canvas_bytes;
-        frames.push(GifFrame {
-            delay_ms,
-            pixels: canvas.clone(),
-        });
-
-        if disposal == 2 {
-            for y in 0..max_y {
-                let dst_off = (top + y) * canvas_stride + left * 4;
-                let dst_row = &mut canvas[dst_off..dst_off + max_x * 4];
-                for px in dst_row.chunks_exact_mut(4) {
-                    px[0] = 0;
-                    px[1] = 0;
-                    px[2] = 0;
-                    px[3] = 255;
+fn lay_over(under: &mut [u8], over: &[u8]) {
+    for (d, s) in under.chunks_exact_mut(4).zip(over.chunks_exact(4)) {
+        match s[3] {
+            0 => {}
+            255 => d.copy_from_slice(s),
+            part => {
+                let (a, rest) = (u16::from(part), 255 - u16::from(part));
+                for k in 0..3 {
+                    d[k] = ((u16::from(s[k]) * a + u16::from(d[k]) * rest) / 255) as u8;
                 }
+                d[3] = 255;
             }
-        } else if let Some(prev) = backup {
-            canvas = prev;
         }
     }
-    require(!frames.is_empty(), "GIF decoded zero frames")?;
-    Ok(GifAnimation {
-        width: canvas_w,
-        height: canvas_h,
-        frames,
-    })
 }
 
 #[cfg(test)]

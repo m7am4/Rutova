@@ -242,13 +242,17 @@ pub fn trim_working_set() {
     }
 }
 
-/// Returns freed memory to Windows, after large things were let go.
-pub fn give_back_memory() {
+pub fn compact_heap() {
     unsafe {
         if let Ok(heap) = GetProcessHeap() {
             HeapCompact(heap, HEAP_FLAGS(0));
         }
     }
+}
+
+/// Returns freed memory to Windows, after large things were let go.
+pub fn give_back_memory() {
+    compact_heap();
     trim_working_set();
 }
 

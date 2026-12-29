@@ -19,17 +19,6 @@ const VIDEO_PREWARM_TAIL_BYTES: usize = 512 * 1024;
 
 #[derive(Clone)]
 pub enum PreloadedAsset {
-    Image {
-        pixels: Arc<Vec<u8>>,
-        width: u32,
-        height: u32,
-    },
-    Gif {
-        frames: Vec<Arc<Vec<u8>>>,
-        delays_100ns: Vec<i64>,
-        width: u32,
-        height: u32,
-    },
     VideoWarmed,
 }
 
@@ -222,19 +211,9 @@ fn preloader_worker(shared: Arc<PreloaderShared>) {
                 continue;
             }
 
-            let current_used: usize = shared
-                .cache
-                .lock()
-                .unwrap()
-                .values()
-                .map(|e| e.ram_bytes)
-                .sum();
-            let remaining = MAX_PRELOAD_RAM_BYTES.saturating_sub(current_used);
-
             let loaded = match kind.as_str() {
-                "image" => preload_image(path, remaining),
-                "gif" if rutova_core::scene::scene_of(path_str).is_some() => None,
-                "gif" => preload_gif(path, remaining),
+                // Photos and GIFs open quickly, so keeping them ready is not worth their memory.
+                "image" | "gif" => None,
                 _ => preload_video(path),
             };
             if shared.stop.load(Ordering::Acquire)
@@ -274,45 +253,6 @@ fn preloader_worker(shared: Arc<PreloaderShared>) {
             }
         }
     }
-}
-
-fn preload_image(path: &Path, remaining_budget: usize) -> Option<(PreloadedAsset, usize)> {
-    let still = rutova_win::imaging::read_still(path, 7680, 4320).ok()?;
-    let ram_bytes = still.pixels.len();
-    if ram_bytes > remaining_budget {
-        return None;
-    }
-    Some((
-        PreloadedAsset::Image {
-            pixels: Arc::new(still.pixels),
-            width: still.width,
-            height: still.height,
-        },
-        ram_bytes,
-    ))
-}
-
-fn preload_gif(path: &Path, remaining_budget: usize) -> Option<(PreloadedAsset, usize)> {
-    let anim = rutova_win::imaging::decode_gif(path).ok()?;
-    let ram_bytes: usize = anim.frames.iter().map(|f| f.pixels.len()).sum();
-    if ram_bytes > remaining_budget {
-        return None;
-    }
-    let delays_100ns = anim
-        .frames
-        .iter()
-        .map(|f| i64::from(f.delay_ms.max(20)) * 10_000)
-        .collect();
-    let frames = anim.frames.into_iter().map(|f| Arc::new(f.pixels)).collect();
-    Some((
-        PreloadedAsset::Gif {
-            frames,
-            delays_100ns,
-            width: anim.width,
-            height: anim.height,
-        },
-        ram_bytes,
-    ))
 }
 
 fn preload_video(path: &Path) -> Option<(PreloadedAsset, usize)> {

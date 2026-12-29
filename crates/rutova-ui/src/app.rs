@@ -6,7 +6,7 @@ use crate::layout::{
     INSPECTOR_CLOSED, SETTINGS_TAB_BASE, WIDGETS_TAB_BASE, INSPECTOR_TAB_BASE, INSPECTOR_TAB_DISPLAY, LIBRARY_TILE_W, PAGE_DESKTOP,
     PLAYLIST_ROW_HEIGHT, UPDATE_BUTTON, UPDATE_CHECK,
     APP_FOLDER, COPIES_FOLDER, SETTINGS_FOLDER,
-    SCENE_BASE, WALLPAPER_SOURCE_BASE, WGT_CATALOG_COLUMNS, WGT_CATALOG_ROW_HEIGHT, ZOOM_IN_BUTTON,
+    WALLPAPER_SOURCE_BASE, WGT_CATALOG_COLUMNS, WGT_CATALOG_ROW_HEIGHT, ZOOM_IN_BUTTON,
     ZOOM_OUT_BUTTON,
 };
 use crate::library::{Library, LIMIT};
@@ -15,7 +15,6 @@ use crate::desktop_preview::{self, Camera};
 use crate::render::{self, Component, DeskSpot, View};
 use crate::tiles::{self, CARD, WHITE};
 use crate::wallpaper_sources::WallpaperSources;
-use rutova_core::scene::{Scene as LiveScene, SCENES, SCENE_ENDING};
 use rutova_core::build;
 use rutova_core::config::{Command, Config, OutputAssignment};
 use rutova_core::json::Json;
@@ -125,6 +124,15 @@ const TIMER_LOOK: usize = 7;
 const TIMER_REST: usize = 8;
 const TIMER_PEEK: usize = 9;
 const TIMER_WAKE: usize = 10;
+const TIMER_SHOWN: usize = 11;
+const TIMER_SECOND: usize = 12;
+const PEEK_LASTS: Duration = Duration::from_millis(2600);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Peek {
+    Solid,
+    Close,
+}
 const REST_AFTER_MS: u32 = 30_000;
 const PEEK_MS: u32 = 1_000;
 const WAKE_WITHIN_MS: u32 = 600;
@@ -615,6 +623,8 @@ struct App {
     live_pending: bool,
     applied_taskbar: TaskbarSettings,
     applied_hud: TaskbarHudSettings,
+    /// What the preview shows for a moment after a switch was turned on.
+    peek: Option<(Peek, Instant)>,
     top_bar: TopBarSettings,
     applied_top_bar: TopBarSettings,
     applied_start_menu: StartMenuSettings,
@@ -702,7 +712,6 @@ struct App {
     preview_bitmap: Option<Arc<Still>>,
     preview_path: String,
     library_bitmaps: BTreeMap<String, Arc<Still>>,
-    scene_pictures: Vec<Arc<Still>>,
     import_queue: Vec<String>,
     repair_queue: Vec<String>,
     repair_target: String,
@@ -1017,6 +1026,7 @@ impl App {
             live_pending: false,
             applied_taskbar: TaskbarSettings::default(),
             applied_hud: TaskbarHudSettings::default(),
+            peek: None,
             top_bar: TopBarSettings::default(),
             applied_top_bar: TopBarSettings::default(),
             applied_start_menu: StartMenuSettings::default(),
@@ -1104,7 +1114,6 @@ impl App {
             preview_bitmap: None,
             preview_path: String::new(),
             library_bitmaps: BTreeMap::new(),
-            scene_pictures: Vec::new(),
             import_queue: Vec::new(),
             repair_queue: Vec::new(),
             repair_target: String::new(),
@@ -1496,14 +1505,9 @@ fn control_specs() -> Vec<(Kind, &'static str, i32)> {
         (Kind::Button, "Prism", BTN_TB_STYLE_BASE + 4),
         (Kind::Label, "Darkness · 0%", LBL_TB_OPACITY),
         (Kind::Slider, "", SLD_TB_OPACITY),
-        (Kind::Button, "Top Bar", layout::TOP_BAR_TAB),
         (Kind::Button, "[ ] Top bar", layout::TOP_BAR_ON),
         (Kind::Button, "[x] Menus", layout::TOP_BAR_MENUS),
         (Kind::Button, "[x] Icons", layout::TOP_BAR_SIGNS),
-        (Kind::Button, "[x] Every screen", layout::TOP_BAR_EVERY),
-        (Kind::Label, "Darkness 40%", layout::TOP_BAR_DARK_LABEL),
-        (Kind::Slider, "", layout::TOP_BAR_DARK),
-        (Kind::Button, "Reset", layout::TOP_BAR_RESET),
         (Kind::Button, "[ ] Floating bar", CHK_TB_FLOATING),
         (Kind::Button, "[ ] Clock seconds", CHK_TB_SECONDS),
         (Kind::Button, "[ ] Middle click closes apps", CHK_TB_MIDDLE),
@@ -1635,10 +1639,6 @@ impl App {
             let widget = self.add(Kind::Button, source.name, WALLPAPER_SOURCE_BASE + index as i32);
             widget.name = source.name.into();
             widget.hint = source.subtitle.into();
-        }
-        for (index, scene) in SCENES.iter().enumerate() {
-            let widget = self.add(Kind::Button, scene.name, SCENE_BASE + index as i32);
-            widget.hint = scene.about.into();
         }
         if let Some(widget) = self.control_mut(FULLSCREEN_COMBO) {
             widget.items = vec![
@@ -1905,7 +1905,6 @@ impl App {
             (CHK_TB_HIDE_BORDER, "Hide top taskbar hairline"),
             (CHK_TB_MAXIMIZED, "Make taskbar solid when a window is maximized"),
             (layout::TOP_BAR_ON, "A menu bar at the top of the screen, like on a Mac"),
-            (layout::TOP_BAR_DARK, "How dark the top bar is"),
             (CHK_TB_SECONDS, "Show seconds in the taskbar clock"),
             (CHK_TB_MIDDLE, "Close an app with the middle mouse button on its taskbar icon"),
             (SLD_TB_RADIUS, "Floating taskbar corner roundness"),
@@ -2104,6 +2103,7 @@ impl App {
 
     /// A Desktop option changed:
     fn desktop_changed(&mut self) {
+        self.top_bar.darkness = self.taskbar.opacity;
         self.set_controls();
         self.enabled();
     }
@@ -2157,6 +2157,11 @@ impl App {
     fn desk_ratio(&self) -> f32 {
         let (_, _, width, height) = self.primary_work_area_dip();
         width as f32 / height as f32
+    }
+
+    fn show_for_a_moment(&mut self, peek: Peek) {
+        self.peek = Some((peek, Instant::now()));
+        self.timer(TIMER_SHOWN, Some(PEEK_LASTS.as_millis() as u32 + 20));
     }
 
     /// The draft's visible widgets with their place as shares of the screen.
@@ -2567,6 +2572,12 @@ impl App {
         view.start_rise = self.motion.at((0, 0, Part::Rise), start);
         view.wheel_open = self.motion.at((0, 1, Part::Rise), wheel);
         view.camera_moving |= view.start_rise != start || view.wheel_open != wheel;
+        let peek = self.peek.filter(|(_, at)| at.elapsed() < PEEK_LASTS).map(|(peek, _)| peek);
+        let on = |this: Peek| if self.desktop_tab == DESKTOP_TAB_TASKBAR && peek == Some(this) { 1.0 } else { 0.0 };
+        let (solid, close) = (on(Peek::Solid), on(Peek::Close));
+        view.solid_peek = self.motion.at((0, 2, Part::Rise), solid);
+        view.close_peek = self.motion.at((0, 3, Part::Rise), close);
+        view.camera_moving |= view.solid_peek != solid || view.close_peek != close;
         if view.wheel_open > 0.0 {
             view.wheel_icons =
                 self.radial.items.iter().map(|item| self.radial_icons.get_or_load(item)).collect();
@@ -3221,7 +3232,6 @@ impl App {
 
     fn let_go(&mut self, keep_desk: bool) {
         self.library_bitmaps.clear();
-        self.scene_pictures.clear();
         self.preview_bitmap = None;
         self.thumbnail = None;
         self.preview_path.clear();
@@ -3593,6 +3603,7 @@ impl App {
         self.applied_hud = self.taskbar_hud.clone();
         self.applied_start_menu = self.start_menu.clone();
         self.top_bar = top_bar_page::saved(&self.directory);
+        self.top_bar.darkness = self.taskbar.opacity;
         self.applied_top_bar = self.top_bar.clone();
         self.applied_widgets = self.widgets.clone();
         if selection_broken || lib_err || pl_err {
@@ -3915,7 +3926,6 @@ impl App {
         let hud_on = self.taskbar_hud.enabled;
         self.enable_top_bar();
         for id in [
-            layout::TOP_BAR_TAB,
             BTN_DESKTOP_TAB_TB,
             BTN_DESKTOP_TAB_STATS,
             BTN_DESKTOP_TAB_SM,
@@ -5163,7 +5173,11 @@ impl App {
         if matches!(self.page, PAGE_DESKTOP | layout::PAGE_WIDGETS) {
             view.seen = Arc::clone(&self.seen);
             if self.looked_at.is_some() || !self.still_capture {
-                view.clock = rutova_win::real_desk::clock();
+                let seconds = self.page == PAGE_DESKTOP && self.taskbar.clock_seconds;
+                view.clock = rutova_win::real_desk::clock(seconds);
+                if seconds && !self.still_capture && unsafe { GetForegroundWindow() } == self.window {
+                    unsafe { SetTimer(Some(self.window), TIMER_SECOND, 1000, None) };
+                }
             }
             (view.preview, view.fit, view.desk_colour) = self.desk_look();
         }
@@ -5263,19 +5277,6 @@ impl App {
                 render::source_row(&mut self.canvas, rect, &component, source);
                 return;
             }
-        }
-        if let Some(index) = scene_index(widget.id) {
-            if self.scene_pictures.is_empty() {
-                let picture = |scene: &rutova_core::scene::SceneInfo| {
-                    let (pixels, w, h) = LiveScene::poster(scene.kind, 640, 360);
-                    Arc::new(Still::new(w, h, pixels))
-                };
-                self.scene_pictures = SCENES.iter().map(picture).collect();
-            }
-            component.image = self.scene_pictures.get(index).cloned();
-            component.selected = self.path == self.scene_path(index);
-            render::scene_tile(&mut self.canvas, rect, &component, SCENES[index].name);
-            return;
         }
         match widget.kind {
             Kind::Slider => {
@@ -5423,8 +5424,6 @@ impl App {
                                 }
                             } else if kind == "image" {
                                 "Image"
-                            } else if rutova_core::scene::scene_of(&text(entry, "path", "")).is_some() {
-                                "Living"
                             } else if kind == "gif" {
                                 "GIF"
                             } else {
@@ -5581,7 +5580,6 @@ impl App {
                     || (widget.id == BTN_RADIAL_MODE_BASE + 1
                         && self.radial.launch_mode == "hover-dwell")
                     || (widget.id == BTN_RADIAL_MODE_BASE + 2 && self.radial.launch_mode == "click")
-                    || (widget.id == layout::TOP_BAR_TAB && self.desktop_tab == layout::DESKTOP_TAB_BAR)
                     || (widget.id == BTN_DESKTOP_TAB_TB && self.desktop_tab == DESKTOP_TAB_TASKBAR)
                     || (widget.id == BTN_DESKTOP_TAB_STATS && self.desktop_tab == DESKTOP_TAB_STATS)
                     || (widget.id == BTN_DESKTOP_TAB_SM && self.desktop_tab == DESKTOP_TAB_START_MENU)
@@ -5908,7 +5906,6 @@ impl Drop for App {
             }
         }
         self.library_bitmaps.clear();
-        self.scene_pictures.clear();
         self.preview_bitmap = None;
         self.thumbnail = None;
         self.brand = None;
@@ -6007,10 +6004,6 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
 fn after_removal(picked: i32, removed: i32, left: i32) -> i32 {
     let moved = if removed < picked { picked - 1 } else { picked };
     moved.min(left - 1)
-}
-
-fn scene_index(id: i32) -> Option<usize> {
-    usize::try_from(id - SCENE_BASE).ok().filter(|index| *index < SCENES.len())
 }
 
 fn taskbar_is_custom(tb: &TaskbarSettings) -> bool {
@@ -6611,6 +6604,18 @@ impl App {
                 }
                 LRESULT(0)
             }
+            WM_TIMER if w.0 == TIMER_SECOND => {
+                self.timer(TIMER_SECOND, None);
+                if self.page == PAGE_DESKTOP {
+                    self.repaint_area(self.scene.stage);
+                }
+                LRESULT(0)
+            }
+            WM_TIMER if w.0 == TIMER_SHOWN => {
+                self.timer(TIMER_SHOWN, None);
+                self.repaint();
+                LRESULT(0)
+            }
             WM_TIMER if w.0 == TIMER_REST => {
                 self.rest();
                 LRESULT(0)
@@ -7044,10 +7049,6 @@ impl App {
             self.live_settings();
             return;
         }
-        if id == layout::TOP_BAR_DARK {
-            self.press_top_bar(id);
-            return;
-        }
         if id == SLD_TB_OPACITY || id == SLD_TB_RADIUS {
             self.taskbar.tint_rgb = 0;
             self.taskbar.use_accent_color = false;
@@ -7411,7 +7412,6 @@ impl App {
                 BTN_DESKTOP_TAB_TB
                     | BTN_DESKTOP_TAB_STATS
                     | BTN_DESKTOP_TAB_SM
-                    | layout::TOP_BAR_TAB
                     | DESKTOP_WHEEL_TAB_BUTTON
             ) {
                 self.center_scroll[PAGE_DESKTOP as usize] = 0;
@@ -7419,8 +7419,6 @@ impl App {
                 self.enter();
                 self.desktop_tab = if id == DESKTOP_WHEEL_TAB_BUTTON {
                     DESKTOP_TAB_WHEEL
-                } else if id == layout::TOP_BAR_TAB {
-                    layout::DESKTOP_TAB_BAR
                 } else if id == BTN_DESKTOP_TAB_SM {
                     DESKTOP_TAB_START_MENU
                 } else if id == BTN_DESKTOP_TAB_STATS {
@@ -8445,10 +8443,6 @@ impl App {
             }
             return true;
         }
-        if let Some(index) = scene_index(id) {
-            self.add_scene(index);
-            return true;
-        }
         if id == UPDATE_CHECK {
             self.set(UPDATE_CHECK, "Checking…");
             self.spawn_update_check(true);
@@ -8484,6 +8478,9 @@ impl App {
                 self.taskbar.clock_seconds = !self.taskbar.clock_seconds;
             } else {
                 self.taskbar.middle_click_close = !self.taskbar.middle_click_close;
+                if self.taskbar.middle_click_close {
+                    self.show_for_a_moment(Peek::Close);
+                }
             }
             self.desktop_changed();
             return true;
@@ -8493,6 +8490,7 @@ impl App {
                 enabled: false,
                 ..TaskbarSettings::default()
             };
+            self.top_bar = TopBarSettings::default();
             self.desktop_changed();
             return true;
         }
@@ -8542,6 +8540,9 @@ impl App {
                     } else {
                         "same".into()
                     };
+                    if self.taskbar.maximized_style != "same" {
+                        self.show_for_a_moment(Peek::Solid);
+                    }
                 }
                 _ => {}
             }
@@ -9561,32 +9562,6 @@ impl App {
             return;
         }
         self.import(paths);
-    }
-
-    fn scene_path(&self, index: usize) -> String {
-        let file = format!("{}{SCENE_ENDING}", SCENES[index].slug);
-        self.directory.join("Scenes").join(file).to_string_lossy().into_owned()
-    }
-
-    /// Puts a living wallpaper in the library and shows it.
-    fn add_scene(&mut self, index: usize) {
-        let path = self.scene_path(index);
-        if self.library.find(&path).is_none() && self.library.entries.len() >= LIMIT {
-            self.selection_error = "Library limit is 64 items; remove items before adding more".into();
-            self.repaint();
-            return;
-        }
-        if !Path::new(&path).is_file() {
-            let (pixels, w, h) = LiveScene::poster(SCENES[index].kind, 1920, 1080);
-            let made = std::fs::create_dir_all(self.directory.join("Scenes")).is_ok()
-                && imaging::save_png_from_bgra(&pixels, w, h, Path::new(&path), w, h).is_ok();
-            if !made {
-                self.selection_error = "This wallpaper could not be saved. Check that the disk has room.".into();
-                self.repaint();
-                return;
-            }
-        }
-        self.import(vec![path]);
     }
 
     fn import(&mut self, paths: Vec<String>) {
@@ -11392,7 +11367,7 @@ impl App {
         self.page = page.clamp(0, layout::PAGE_COUNT - 1);
         self.inspector_tab = tab.clamp(INSPECTOR_CLOSED, 3);
         if self.page == PAGE_DESKTOP {
-            self.desktop_tab = tab.clamp(0, 4);
+            self.desktop_tab = tab.clamp(0, 3);
         }
         self.settings_tab = tab.clamp(0, 4);
         self.widgets_tab = tab.clamp(0, 1);
@@ -11671,9 +11646,6 @@ mod wiring_tests {
         for index in 0..WallpaperSources::all.len() as i32 {
             by_id.insert(WALLPAPER_SOURCE_BASE + index, Kind::Button);
         }
-        for index in 0..SCENES.len() as i32 {
-            by_id.insert(SCENE_BASE + index, Kind::Button);
-        }
 
         let handled_buttons: HashSet<i32> = [
             TAB_WALLPAPER,
@@ -11767,12 +11739,9 @@ mod wiring_tests {
             CHK_TB_MAXIMIZED,
             CHK_TB_SECONDS,
             CHK_TB_MIDDLE,
-            layout::TOP_BAR_TAB,
             layout::TOP_BAR_ON,
             layout::TOP_BAR_MENUS,
             layout::TOP_BAR_SIGNS,
-            layout::TOP_BAR_EVERY,
-            layout::TOP_BAR_RESET,
             BTN_DESKTOP_TAB_TB,
             BTN_DESKTOP_TAB_STATS,
             BTN_DESKTOP_TAB_SM,
@@ -11861,7 +11830,6 @@ mod wiring_tests {
         ]
         .into_iter()
         .chain((0..WallpaperSources::all.len() as i32).map(|i| WALLPAPER_SOURCE_BASE + i))
-        .chain((0..SCENES.len() as i32).map(|i| SCENE_BASE + i))
         .chain((layout::SEARCH_ON..=layout::SEARCH_CLEAR).filter(|id| ![603, 611, 612].contains(id)))
         .chain(layout::SCREEN_BASE..layout::SCREEN_BASE + layout::MOST_SCREENS as i32)
         .chain(layout::SCREEN_MODE_BASE..layout::SCREEN_MODE_BASE + 3)
@@ -11921,7 +11889,6 @@ mod wiring_tests {
             VISUAL_SATURATION,
             VISUAL_HUE,
             VISUAL_SHARPNESS,
-            layout::TOP_BAR_DARK,
             SLD_TB_OPACITY,
             SLD_TB_RADIUS,
             SLD_SM_OPACITY,
