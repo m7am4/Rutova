@@ -15,7 +15,9 @@ use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromRect, MONITORINF
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VIRTUAL_KEY, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT, VIRTUAL_KEY, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON,
+};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -31,6 +33,7 @@ const QUIET: u32 = 0xA8A8AD;
 const TIMER_LOOK: usize = 1;
 const TIMER_WATCH: usize = 2;
 const ASKED: u32 = WM_APP + 1;
+const ESC: i32 = 1;
 
 #[derive(Clone, Copy)]
 struct Wanted {
@@ -118,7 +121,12 @@ fn run() {
             };
             PANEL.with(|place| *place.borrow_mut() = Some(panel));
             with(Panel::start);
+            // Esc belongs to the panel while it is open.
+            let _ = RegisterHotKey(None, ESC, MOD_NOREPEAT, u32::from(VK_ESCAPE.0));
             while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+                if message.message == WM_HOTKEY {
+                    break;
+                }
                 if message.hwnd.0.is_null() && message.message == ASKED {
                     if let Some(wanted) = OPEN.lock().unwrap().1 {
                         with(|panel| panel.change(wanted));
@@ -127,13 +135,14 @@ fn run() {
                 }
                 DispatchMessageW(&message);
             }
+            let _ = UnregisterHotKey(None, ESC);
             PANEL.with(|place| *place.borrow_mut() = None);
             let _ = DestroyWindow(window);
         }
         *OPEN.lock().unwrap() = (0, None);
         crate::d2d_shared::release_all();
     }
-    crate::process::compact_heap();
+    crate::process::give_back_memory();
 }
 
 fn make_window() -> Option<HWND> {
@@ -203,7 +212,6 @@ impl Panel {
         }
         unsafe {
             SetTimer(Some(self.window), TIMER_LOOK, if self.rows.is_some() { 1_500 } else { 500 }, None);
-            GetAsyncKeyState(i32::from(VK_ESCAPE.0));
             SetTimer(Some(self.window), TIMER_WATCH, 40, None);
         }
     }
@@ -268,9 +276,7 @@ impl Panel {
             self.foot_lit = false;
             self.draw();
         }
-        // The last bit remembers a tap between two looks.
-        let escaped = unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE.0)) } != 0;
-        escaped || (fresh && !ours)
+        held(VK_ESCAPE) || (fresh && !ours)
     }
 
     fn on_foot(&self, y: f32) -> bool {
