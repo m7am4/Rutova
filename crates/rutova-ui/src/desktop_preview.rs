@@ -174,7 +174,7 @@ pub fn draw(c: &mut Canvas, screen: Rect, v: &View, rise: f32) {
     }
     c.clip(screen);
     let whole = v.wheel_open < 0.5 && v.start_rise < 0.5;
-    let top_h = if v.top_bar.enabled && whole { top_bar_height(screen) } else { 0.0 };
+    let top_h = if v.top_bar.enabled && whole { top_bar_unit(screen, v.top_bar.size) * rutova_win::top_bar::units_tall(&v.top_bar) } else { 0.0 };
     // The taskbar goes away while the top bar is there.
     let below = !v.top_bar.enabled || v.inspector_tab != DESKTOP_TAB_TASKBAR;
     let bar_room = if below { bar_h } else { 0.0 };
@@ -203,10 +203,10 @@ fn maximized_window(c: &mut Canvas, area: Rect, shown: f32) {
     }
 }
 
-/// Height of the top bar in the preview, on the same measure as the taskbar.
-pub fn top_bar_height(screen: Rect) -> f32 {
+/// One unit of the top bar in the preview, on the same measure as the taskbar.
+pub fn top_bar_unit(screen: Rect, size: u8) -> f32 {
     // Wide enough for everything that the real one shows.
-    (bar_height(screen) * 0.62).min(screen.w * 28.0 / 900.0).max(14.0)
+    (bar_height(screen) * 0.62).min(screen.w * 28.0 / 900.0).max(14.0) / 28.0 * f32::from(size) / 100.0
 }
 
 /// Tiles of the app wheel in the middle of `area`, as large as they fit.

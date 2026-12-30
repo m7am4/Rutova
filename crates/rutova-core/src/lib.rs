@@ -41,6 +41,7 @@ pub mod top_bar;
 pub mod trace;
 pub mod traits;
 pub mod updates;
+pub mod usage;
 pub mod widgets;
 
 pub use config::{Command, Config, OutputAssignment};

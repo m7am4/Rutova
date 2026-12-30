@@ -75,6 +75,8 @@ pub const DESKTOP_TAB_TASKBAR: i32 = 0;
 pub const DESKTOP_TAB_START_MENU: i32 = 1;
 pub const DESKTOP_TAB_STATS: i32 = 2;
 pub const DESKTOP_TAB_WHEEL: i32 = 3;
+/// The Taskbar tab while the top bar is on.
+pub const DESKTOP_TAB_TOP: i32 = 4;
 pub const SETTINGS_TAB_GENERAL: i32 = 0;
 pub const SETTINGS_TAB_PAUSE: i32 = 1;
 pub const SETTINGS_TAB_DAY: i32 = 2;
@@ -97,8 +99,12 @@ pub const DESKTOP_WHEEL_TAB_BUTTON: i32 = 562;
 pub const ADJUST_BUTTON: i32 = 563;
 pub const RESET_BUTTON: i32 = 564;
 pub const TOP_BAR_ON: i32 = 580;
-pub const TOP_BAR_MENUS: i32 = 583;
-pub const TOP_BAR_SIGNS: i32 = 584;
+/// Logo, app name, menus, date, battery, Wi-Fi, sound, search, quick settings, seconds, clock in the middle, all screens.
+pub const TOP_BAR_PARTS: [i32; 12] = [581, 582, 583, 596, 584, 585, 593, 594, 595, 597, 598, 599];
+pub const TOP_BAR_SHAPES: [i32; 3] = [586, 587, 588];
+/// Name and bar of the sliders for darkness and size.
+pub const TOP_BAR_DARK: (i32, i32) = (589, 590);
+pub const TOP_BAR_SIZE: (i32, i32) = (591, 592);
 pub const SETTINGS_TAB_BASE: i32 = 570;
 pub const WIDGETS_TAB_BASE: i32 = 575;
 pub const TASKBAR_CUSTOM: i32 = 424;
@@ -166,7 +172,7 @@ fn part(width: f32, count: usize, index: usize) -> (f32, f32) {
 
 /// Controls that only carry the text of a slider or drop-down list, which draws it itself.
 fn text_only(id: i32) -> bool {
-    matches!(id, 407 | 422 | 438 | 448 | 454 | 457 | 468 | 477 | 530 | 532 | 262 | 225..=229)
+    matches!(id, 407 | 589 | 591 | 422 | 438 | 448 | 454 | 457 | 468 | 477 | 530 | 532 | 262 | 225..=229)
 }
 
 struct Page {
@@ -542,6 +548,17 @@ fn desktop(p: &mut Page, w: f32, tab: i32) {
             p.row(&[435, 436, 452, 453], pane, 0.0, FIRST + 390.0, w, 78.0);
             FIRST + 468.0
         }
+        DESKTOP_TAB_TOP => {
+            p.row(&TOP_BAR_SHAPES, pane, 0.0, FIRST, w, 70.0);
+            let (right, half) = part(w, 2, 1);
+            p.slider(TOP_BAR_DARK, pane, 0.0, FIRST + 77.0, half, 40.0);
+            p.slider(TOP_BAR_SIZE, pane, right, FIRST + 77.0, half, 40.0);
+            for (index, four) in TOP_BAR_PARTS.chunks(4).enumerate() {
+                p.row(four, pane, 0.0, FIRST + 124.0 + index as f32 * 77.0, w, 70.0);
+            }
+            p.put(TOP_BAR_ON, pane, 0.0, FIRST + 355.0, w, 70.0);
+            FIRST + 425.0
+        }
         _ => {
             p.row(&[402, 403, 404], pane, 0.0, FIRST, w, 70.0);
             p.row(&[405, 406, TASKBAR_CUSTOM], pane, 0.0, FIRST + 77.0, w, 70.0);
@@ -550,7 +567,7 @@ fn desktop(p: &mut Page, w: f32, tab: i32) {
             p.slider((422, 423), pane, right, FIRST + 154.0, half, 40.0);
             p.row(&[400, 416, 417], pane, 0.0, FIRST + 201.0, w, 70.0);
             p.row(&[420, 425, 426], pane, 0.0, FIRST + 278.0, w, 70.0);
-            p.row(&[TOP_BAR_ON, TOP_BAR_MENUS, TOP_BAR_SIGNS], pane, 0.0, FIRST + 355.0, w, 70.0);
+            p.put(TOP_BAR_ON, pane, 0.0, FIRST + 355.0, w, 70.0);
             FIRST + 425.0
         }
     };
@@ -775,7 +792,7 @@ fn settings(p: &mut Page, w: f32, tab: i32) {
 pub fn page_tabs(page: i32) -> &'static [i32] {
     match page {
         PAGE_WALLPAPER => &[INSPECTOR_CLOSED, 0, 1, 2, 3],
-        PAGE_DESKTOP => &[0, 1, 2, 3],
+        PAGE_DESKTOP => &[0, 1, 2, 3, 4],
         PAGE_PREFERENCES => &[0, 1, 2, 3, 4],
         PAGE_WIDGETS | PAGE_SEARCH => &[0, 1],
         _ => &[0],

@@ -129,6 +129,8 @@ struct Span {
 struct Bar {
     window: HWND,
     scale: f32,
+    /// Points for one unit of the bar: the scale of the screen and the chosen size.
+    unit: f32,
     area: RECT,
     zones: Vec<(Span, Zone)>,
     hover: Option<Zone>,
@@ -400,7 +402,7 @@ fn take_room(window: HWND, screen: RECT, tall: i32) -> RECT {
     RECT { bottom: data.rc.top + tall, ..data.rc }
 }
 
-fn show(window: HWND, dib: &WidgetDib, x: i32, y: i32) {
+pub(crate) fn show(window: HWND, dib: &WidgetDib, x: i32, y: i32) {
     let blend = BLENDFUNCTION {
         BlendOp: AC_SRC_OVER as u8,
         BlendFlags: 0,
@@ -426,7 +428,8 @@ fn show(window: HWND, dib: &WidgetDib, x: i32, y: i32) {
 impl State {
     fn take_settings(&mut self) {
         let new = self.settings.lock().unwrap().clone();
-        let rebuild = new.every_screen != self.now.every_screen;
+        let shape = |set: &TopBarSettings| (set.every_screen, set.size, room(set).1 as i32);
+        let rebuild = shape(&new) != shape(&self.now);
         self.now = new;
         if rebuild {
             self.build();
@@ -458,8 +461,9 @@ impl State {
             };
             let scale = crate::dpi::dpi_for_monitor(monitor).unwrap_or(96) as f32 / 96.0;
             unsafe { SHAppBarMessage(ABM_NEW, &mut bar_data(window, screen)) };
-            let area = take_room(window, screen, (HEIGHT * scale).round() as i32);
-            self.bars.push(Bar { window, scale, area, zones: Vec::new(), hover: None, covered: false, face: None });
+            let unit = scale * f32::from(self.now.size) / 100.0;
+            let area = take_room(window, screen, (room(&self.now).1 * unit).round() as i32);
+            self.bars.push(Bar { window, scale, unit, area, zones: Vec::new(), hover: None, covered: false, face: None });
         }
         self.watch_taskbar(self.taskbar_away);
         self.look_for_full_screen();
@@ -529,7 +533,7 @@ impl State {
         for bar in &mut self.bars {
             let on = unsafe { MonitorFromWindow(bar.window, MONITOR_DEFAULTTONEAREST) };
             if let Some((_, screen, _)) = screens.iter().find(|one| one.0 == on) {
-                bar.area = take_room(bar.window, *screen, (HEIGHT * bar.scale).round() as i32);
+                bar.area = take_room(bar.window, *screen, (room(&self.now).1 * bar.unit).round() as i32);
             }
         }
         self.look_for_full_screen();
@@ -608,8 +612,8 @@ impl State {
     fn draw_bars(&mut self) {
         self.later(TIMER_REST, REST_AFTER_MS);
         let battery = battery();
-        let seconds = crate::taskbar_extras::clock_shows_seconds();
-        let clock = clock(seconds.then_some(None));
+        let seconds = self.now.seconds;
+        let clock = clock(self.now.date, seconds.then_some(None));
         let open = self.popup.as_ref().map(|popup| (popup.bar, popup.menu));
         let app = self.front.as_ref().map(|front| shorter(&front.name, 34));
         for bar in &mut self.bars {
@@ -619,9 +623,9 @@ impl State {
             let (w, h) = (bar.area.right - bar.area.left, bar.area.bottom - bar.area.top);
             let Some(dib) = WidgetDib::new(w, h) else { continue };
             let lit = open.filter(|(on, _)| *on == bar.window).map(|(_, menu)| Zone::Menu(menu)).or(bar.hover);
-            let wide = w as f32 / bar.scale;
+            let wide = w as f32 / bar.unit;
             let mut draw = |dib: &WidgetDib, clock: &str| {
-                self.canvas.begin(dib, bar.scale).then(|| {
+                self.canvas.begin(dib, bar.unit).then(|| {
                     let zones = draw_bar(&mut self.canvas, wide, &self.now, app.as_deref(), clock, battery, lit);
                     self.canvas.end();
                     zones
@@ -635,7 +639,7 @@ impl State {
                 continue;
             }
             let Some(mut sheet) = WidgetDib::new(w, h) else { continue };
-            let texts: Vec<String> = (0..10).map(|digit| self::clock(Some(Some(digit)))).collect();
+            let texts: Vec<String> = (0..10).map(|digit| self::clock(self.now.date, Some(Some(digit)))).collect();
             let Some(span) = bar.zones.iter().find(|zone| zone.1 == Zone::Clock).map(|zone| zone.0) else { continue };
             let mut sheets = Vec::new();
             for text in &texts {
@@ -643,7 +647,7 @@ impl State {
                     sheets.push(sheet.columns(0, w));
                 }
             }
-            let Some((places, wide)) = second_places(&mut self.canvas, &clock, span, bar.scale, w) else { continue };
+            let Some((places, wide)) = second_places(&mut self.canvas, &clock, span, bar.unit, w) else { continue };
             let digits = sheets
                 .iter()
                 .map(|drawn| {
@@ -677,7 +681,7 @@ impl State {
             return;
         }
         let Some(bar) = self.bars.iter_mut().find(|bar| bar.window == window) else { return };
-        let hover = at.and_then(|at| zone_at(&bar.zones, at.x as f32 / bar.scale));
+        let hover = at.and_then(|at| zone_at(&bar.zones, at.x as f32 / bar.unit));
         if hover == bar.hover {
             return;
         }
@@ -691,7 +695,7 @@ impl State {
 
     fn pressed(&mut self, window: HWND, at: POINT) {
         let Some(bar) = self.bars.iter().find(|bar| bar.window == window) else { return };
-        if let Some(Zone::Menu(menu)) = zone_at(&bar.zones, at.x as f32 / bar.scale) {
+        if let Some(Zone::Menu(menu)) = zone_at(&bar.zones, at.x as f32 / bar.unit) {
             if self.popup.as_ref().is_some_and(|popup| popup.menu == menu && popup.bar == window) {
                 self.close_menu();
                 self.draw_bars();
@@ -723,7 +727,7 @@ impl State {
             return Some((Doing::Act(act), self.front.clone()));
         }
         let bar = self.bars.iter().find(|bar| bar.window == window)?;
-        match zone_at(&bar.zones, at.x as f32 / bar.scale)? {
+        match zone_at(&bar.zones, at.x as f32 / bar.unit)? {
             Zone::Menu(_) => None,
             zone => Some((Doing::Zone(zone), self.front.clone())),
         }
@@ -756,7 +760,7 @@ impl State {
         let Some(window) = make_window() else { return };
         let (scale, area) = (bar.scale, bar.area);
         let most = area.right - (wide * scale) as i32 - 6;
-        let x = (area.left + (left * scale) as i32).min(most).max(area.left + 6);
+        let x = (area.left + (left * bar.unit) as i32).min(most).max(area.left + 6);
         let y = area.bottom + (4.0 * scale) as i32;
         self.popup = Some(Popup {
             window,
@@ -869,6 +873,12 @@ fn logo(c: &PremulWidgetCanvas, x: f32, y: f32) {
     }
 }
 
+/// The room above and beside a floating bar, and how tall the window of the bar is.
+fn room(set: &TopBarSettings) -> (f32, f32) {
+    if set.shape == "full" { (0.0, HEIGHT) } else { (5.0, HEIGHT + 6.0) }
+}
+
+/// `wide` is counted in units of the usual size.
 fn draw_bar(
     c: &mut PremulWidgetCanvas,
     wide: f32,
@@ -878,85 +888,120 @@ fn draw_bar(
     battery: Option<(u8, bool)>,
     lit: Option<Zone>,
 ) -> Vec<(Span, Zone)> {
-    let film = (f32::from(set.darkness) / 100.0).max(1.5 / 255.0);
-    c.fill_rr(0.0, 0.0, wide, HEIGHT, 0.0, 0x000000, film);
+    let floats = set.shape != "full";
+    let (top, _) = room(set);
+    let edge = if floats { 12.0 } else { 0.0 };
     let mut zones: Vec<(Span, Zone)> = Vec::new();
-    let glow = |c: &PremulWidgetCanvas, span: Span, zone: Zone| {
-        if lit == Some(zone) {
-            c.fill_rr(span.left, 3.0, span.right - span.left, HEIGHT - 6.0, 6.0, WHITE, 0.20);
-        }
-    };
 
-    let mut right = wide - 6.0;
-    let (pieces, clock_wide) = clock_pieces(c, clock, right - CLOCK_PAD);
+    // Where everything goes, from both ends
+    let mut right = wide - edge - 6.0;
+    let (_, clock_wide) = clock_pieces(c, clock, 0.0);
     let clock_wide = clock_wide + 2.0 * CLOCK_PAD;
-    let mut place = |zone: Zone, w: f32, zones: &mut Vec<(Span, Zone)>| {
-        let span = Span { left: right - w, right };
+    if !set.clock_middle {
+        zones.push((Span { left: right - clock_wide, right }, Zone::Clock));
+        right -= clock_wide;
+    }
+    let signs = [
+        (set.controls, Zone::Controls, '\u{E9E9}'),
+        (set.search, Zone::Search, '\u{E721}'),
+        (set.sound, Zone::Sound, '\u{E767}'),
+        (set.network, Zone::Network, '\u{E701}'),
+    ];
+    for (_, zone, _) in signs.iter().filter(|sign| sign.0) {
+        zones.push((Span { left: right - 32.0, right }, *zone));
+        right -= 32.0;
+    }
+    let charge = battery.filter(|_| set.battery).map(|(part, charging)| (part, charging, format!("{part}%")));
+    if let Some((_, _, said)) = &charge {
+        let w = c.text_width(said, 12.0, 1) + 46.0;
+        zones.push((Span { left: right - w, right }, Zone::Battery));
         right -= w;
-        zones.push((span, zone));
-        span
-    };
-    let span = place(Zone::Clock, clock_wide, &mut zones);
-    glow(c, span, Zone::Clock);
-    for (said, at) in &pieces {
-        text(c, said, *at, 12.5, 2);
     }
-    if set.signs {
-        for (zone, sign) in
-            [(Zone::Controls, '\u{E9E9}'), (Zone::Search, '\u{E721}'), (Zone::Sound, '\u{E767}'), (Zone::Network, '\u{E701}')]
-        {
-            let span = place(zone, 32.0, &mut zones);
-            glow(c, span, zone);
-            symbol(c, sign, span, 14.0);
-        }
-        if let Some((part, charging)) = battery {
-            let said = format!("{part}%");
-            let said_wide = c.text_width(&said, 12.0, 1);
-            let span = place(Zone::Battery, said_wide + 46.0, &mut zones);
-            glow(c, span, Zone::Battery);
-            text(c, &said, Span { left: span.left + 2.0, right: span.left + said_wide + 14.0 }, 12.0, 1);
-            draw_battery(c, span.right - 33.0, part, charging);
-        }
-    }
-    let free = right - 10.0;
+    let middle = set.clock_middle.then(|| Span { left: (wide - clock_wide) / 2.0, right: (wide + clock_wide) / 2.0 });
+    let free = middle.map_or(right, |middle| middle.left) - 10.0;
+    zones.extend(middle.map(|middle| (middle, Zone::Clock)));
 
-    let mut left = 8.0;
-    for menu in menus(app.is_some(), set.menus) {
-        let zone = Zone::Menu(*menu);
-        let (said, weight) = match menu {
-            Menu::App => (app.unwrap_or("Desktop"), 3),
-            other => (menu_name(*other), 1),
-        };
-        let w = if *menu == Menu::Rutova { 36.0 } else { c.text_width(said, 12.5, weight) + 20.0 };
+    let mut left = edge + 8.0;
+    let start = left;
+    for menu in menus(set, app.is_some()) {
+        let weight = if menu == Menu::App { 3 } else { 1 };
+        let said = if menu == Menu::App { app.unwrap_or("Desktop") } else { menu_name(menu) };
+        let w = if menu == Menu::Rutova { 36.0 } else { c.text_width(said, 12.5, weight) + 20.0 };
         if left + w > free {
             break;
         }
-        let span = Span { left, right: left + w };
-        glow(c, span, zone);
-        if *menu == Menu::Rutova {
-            logo(c, left + 11.0, 7.0);
-        } else {
-            text(c, said, span, 12.5, weight);
-        }
-        zones.push((span, zone));
+        zones.push((Span { left, right: left + w }, Zone::Menu(menu)));
         left += w;
+    }
+
+    // Behind it
+    let film = f32::from(set.darkness) / 100.0;
+    let round = HEIGHT / 2.0;
+    if !floats {
+        c.fill_rr(0.0, 0.0, wide, HEIGHT, 0.0, 0x000000, film.max(1.5 / 255.0));
+    } else if set.shape == "pill" {
+        c.fill_rr(edge, top, wide - 2.0 * edge, HEIGHT, round, 0x000000, film.max(1.5 / 255.0));
+    } else {
+        let island = |from: f32, to: f32| {
+            if to - from > 1.0 {
+                c.fill_rr(from, top, to - from, HEIGHT, round, 0x000000, film.max(1.5 / 255.0));
+            }
+        };
+        if left > start {
+            island(edge, left + 8.0);
+        }
+        if right < wide - edge - 6.0 {
+            island(right - 6.0, wide - edge);
+        }
+        if let Some(middle) = middle {
+            island(middle.left - 4.0, middle.right + 4.0);
+        }
+    }
+
+    // On it
+    for (span, zone) in &zones {
+        if lit == Some(*zone) {
+            c.fill_rr(span.left, top + 3.0, span.right - span.left, HEIGHT - 6.0, if floats { 11.0 } else { 6.0 }, WHITE, 0.20);
+        }
+        match zone {
+            Zone::Clock => {
+                for (said, at) in clock_pieces(c, clock, span.right - CLOCK_PAD).0 {
+                    text(c, &said, at, top, 12.5, 2);
+                }
+            }
+            Zone::Battery => {
+                if let Some((part, charging, said)) = &charge {
+                    let said_right = span.right - 44.0 + 12.0;
+                    text(c, said, Span { left: span.left + 2.0, right: said_right }, top, 12.0, 1);
+                    draw_battery(c, span.right - 33.0, top, *part, *charging);
+                }
+            }
+            Zone::Menu(Menu::Rutova) => logo(c, span.left + 11.0, top + 7.0),
+            Zone::Menu(Menu::App) => text(c, app.unwrap_or("Desktop"), *span, top, 12.5, 3),
+            Zone::Menu(menu) => text(c, menu_name(*menu), *span, top, 12.5, 1),
+            other => {
+                if let Some((_, _, sign)) = signs.iter().find(|sign| sign.1 == *other) {
+                    symbol(c, *sign, *span, top, 14.0);
+                }
+            }
+        }
     }
     zones
 }
 
-fn text(c: &mut PremulWidgetCanvas, said: &str, at: Span, size: f32, weight: u8) {
+fn text(c: &mut PremulWidgetCanvas, said: &str, at: Span, top: f32, size: f32, weight: u8) {
     let w = at.right - at.left;
-    c.draw_text(said, at.left, 0.0, w, HEIGHT - 1.0, FontFamilyKind::Ui, size, weight, AlignKind::Center, WHITE, 1.0, true);
+    c.draw_text(said, at.left, top, w, HEIGHT - 1.0, FontFamilyKind::Ui, size, weight, AlignKind::Center, WHITE, 1.0, true);
 }
 
-fn symbol(c: &mut PremulWidgetCanvas, sign: char, at: Span, size: f32) {
+fn symbol(c: &mut PremulWidgetCanvas, sign: char, at: Span, top: f32, size: f32) {
     let w = at.right - at.left;
     let sign = sign.to_string();
-    c.draw_text(&sign, at.left, 0.0, w, HEIGHT, FontFamilyKind::Symbol, size, 1, AlignKind::Center, WHITE, 1.0, true);
+    c.draw_text(&sign, at.left, top, w, HEIGHT, FontFamilyKind::Symbol, size, 1, AlignKind::Center, WHITE, 1.0, true);
 }
 
-fn draw_battery(c: &mut PremulWidgetCanvas, x: f32, part: u8, charging: bool) {
-    let y = HEIGHT / 2.0 - 5.5;
+fn draw_battery(c: &mut PremulWidgetCanvas, x: f32, top: f32, part: u8, charging: bool) {
+    let y = top + HEIGHT / 2.0 - 5.5;
     c.fill_rr(x, y, 22.0, 11.0, 3.2, WHITE, 0.36);
     c.fill_rr(x + 23.0, y + 3.5, 1.8, 4.0, 0.9, WHITE, 0.5);
     let full = (22.0 * f32::from(part.min(100)) / 100.0).max(4.0);
@@ -1027,19 +1072,24 @@ fn second_places(c: &mut PremulWidgetCanvas, clock: &str, span: Span, scale: f32
     (wide > 0 && first >= 0 && end <= most).then_some(([first, second], wide))
 }
 
+/// Height of the bar in its own units.
+pub fn units_tall(set: &TopBarSettings) -> f32 {
+    room(set).1
+}
+
 /// The bar as it looks on a screen, for the preview in the app.
-pub fn picture(wide: f32, scale: f32, set: &TopBarSettings, app: &str, seconds: bool) -> Option<crate::imaging::Still> {
-    let (w, h) = ((wide * scale).round() as i32, (HEIGHT * scale).round() as i32);
+pub fn picture(wide: f32, scale: f32, set: &TopBarSettings, app: &str) -> Option<crate::imaging::Still> {
+    let (w, h) = ((wide * scale).round() as i32, (room(set).1 * scale).round() as i32);
     let dib = WidgetDib::new(w, h)?;
     let mut canvas = PremulWidgetCanvas::new();
     canvas.begin(&dib, scale).then_some(())?;
-    draw_bar(&mut canvas, wide, set, Some(app), &clock(seconds.then_some(None)), battery(), None);
+    draw_bar(&mut canvas, wide, set, Some(app), &clock(set.date, set.seconds.then_some(None)), battery(), None);
     canvas.end();
     Some(crate::imaging::Still::new_premultiplied(w as u32, h as u32, dib.copy_bgra()))
 }
 
 /// "Tue Dec 30  11:42 PM", with seconds when asked. `Some(Some(4))` writes 44 as the seconds.
-fn clock(seconds: Option<Option<u16>>) -> String {
+fn clock(date: bool, seconds: Option<Option<u16>>) -> String {
     let (mut day, mut time) = ([0u16; 40], [0u16; 40]);
     let form = match (crate::real_desk::counts_to_12(), seconds.is_some()) {
         (true, false) => w!("h:mm tt"),
@@ -1063,7 +1113,7 @@ fn clock(seconds: Option<Option<u16>>) -> String {
     if let (Some(Some(digit)), Some(at)) = (seconds, time.rfind(':')) {
         time.replace_range(at + 1..at + 3, &format!("{digit}{digit}"));
     }
-    format!("{}   {time}", said(&day, d))
+    if date { format!("{}   {time}", said(&day, d)) } else { time }
 }
 
 /// How full it is and whether it charges. None on a PC without a battery.
@@ -1100,7 +1150,7 @@ fn process_of(window: HWND) -> u32 {
     process
 }
 
-fn program_of(process: u32) -> Option<String> {
+pub(crate) fn program_of(process: u32) -> Option<String> {
     let mut path = vec![0u16; 2048];
     let mut length = path.len() as u32;
     unsafe {
@@ -1111,7 +1161,7 @@ fn program_of(process: u32) -> Option<String> {
 }
 
 /// "Discord" for its program, as the file itself says.
-fn described(program: &str) -> Option<String> {
+pub(crate) fn described(program: &str) -> Option<String> {
     let path = to_wide(program);
     let path = PCWSTR(path.as_ptr());
     unsafe {
@@ -1326,11 +1376,12 @@ fn open_search() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rutova_core::top_bar::SHAPES;
 
     fn drawn(wide: f32, set: &TopBarSettings, app: Option<&str>) -> (Vec<(Span, Zone)>, Vec<u8>) {
         let _com = crate::real_desk::Com::start();
         let mut canvas = PremulWidgetCanvas::new();
-        let dib = WidgetDib::new(wide as i32, HEIGHT as i32).unwrap();
+        let dib = WidgetDib::new(wide as i32, room(set).1 as i32).unwrap();
         assert!(canvas.begin(&dib, 1.0));
         let zones = draw_bar(&mut canvas, wide, set, app, "Tue Dec 30   11:42 PM", Some((80, true)), None);
         canvas.end();
@@ -1340,8 +1391,13 @@ mod tests {
     #[test]
     fn nothing_in_the_bar_lies_over_something_else() {
         for wide in [500.0, 800.0, 1366.0, 1920.0, 3440.0] {
-            for app in [None, Some("A rather long name of an app here")] {
-                let (mut zones, _) = drawn(wide, &TopBarSettings::default(), app);
+            let all = TopBarSettings::default();
+            let sets = SHAPES.iter().flat_map(|shape| [false, true].map(|clock_middle| TopBarSettings { shape: shape.to_string(), clock_middle, ..all.clone() }));
+            for (set, app) in sets.flat_map(|set| [(set.clone(), None), (set, Some("A rather long name of an app here"))]) {
+                if set.clock_middle && wide < 1000.0 {
+                    continue;
+                }
+                let (mut zones, _) = drawn(wide, &set, app);
                 zones.sort_by(|a, b| a.0.left.total_cmp(&b.0.left));
                 assert!(zones.windows(2).all(|two| two[0].0.right <= two[1].0.left + 0.01), "{wide}");
                 assert!(zones[0].0.left >= 0.0 && zones[zones.len() - 1].0.right <= wide);
@@ -1395,8 +1451,9 @@ mod tests {
 
     #[test]
     fn the_clock_waits_for_the_next_minute() {
-        assert!((1..=60_060).contains(&until_next_minute()) && !clock(None).is_empty());
-        let (plain, nines) = (clock(Some(None)), clock(Some(Some(9))));
+        assert!((1..=60_060).contains(&until_next_minute()) && !clock(true, None).is_empty());
+        let (plain, nines) = (clock(true, Some(None)), clock(true, Some(Some(9))));
+        assert!(clock(false, None).len() < clock(true, None).len());
         assert!(nines.contains(":99") && plain.matches(':').count() == 2 && nines.len() == plain.len());
     }
 }

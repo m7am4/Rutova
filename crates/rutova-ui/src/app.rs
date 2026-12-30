@@ -1508,8 +1508,25 @@ fn control_specs() -> Vec<(Kind, &'static str, i32)> {
         (Kind::Label, "Darkness · 0%", LBL_TB_OPACITY),
         (Kind::Slider, "", SLD_TB_OPACITY),
         (Kind::Button, "[ ] Top bar", layout::TOP_BAR_ON),
-        (Kind::Button, "[x] Menus", layout::TOP_BAR_MENUS),
-        (Kind::Button, "[x] Icons", layout::TOP_BAR_SIGNS),
+        (Kind::Button, "[x] Logo", 581),
+        (Kind::Button, "[x] App name", 582),
+        (Kind::Button, "[x] Menus", 583),
+        (Kind::Button, "[x] Date", 596),
+        (Kind::Button, "[x] Battery", 584),
+        (Kind::Button, "[x] Wi-Fi", 585),
+        (Kind::Button, "[x] Sound", 593),
+        (Kind::Button, "[x] Search", 594),
+        (Kind::Button, "[x] Controls", 595),
+        (Kind::Button, "[x] Seconds", 597),
+        (Kind::Button, "[x] Clock in the middle", 598),
+        (Kind::Button, "[x] All screens", 599),
+        (Kind::Button, "Full", layout::TOP_BAR_SHAPES[0]),
+        (Kind::Button, "Pill", layout::TOP_BAR_SHAPES[1]),
+        (Kind::Button, "Islands", layout::TOP_BAR_SHAPES[2]),
+        (Kind::Label, "Darkness 40%", layout::TOP_BAR_DARK.0),
+        (Kind::Slider, "", layout::TOP_BAR_DARK.1),
+        (Kind::Label, "Size 100%", layout::TOP_BAR_SIZE.0),
+        (Kind::Slider, "", layout::TOP_BAR_SIZE.1),
         (Kind::Button, "[ ] Floating bar", CHK_TB_FLOATING),
         (Kind::Button, "[ ] Clock seconds", CHK_TB_SECONDS),
         (Kind::Button, "[ ] Middle click closes apps", CHK_TB_MIDDLE),
@@ -1906,6 +1923,9 @@ impl App {
             (CHK_TB_FLOATING, "Floating rounded taskbar shape"),
             (CHK_TB_HIDE_BORDER, "Hide top taskbar hairline"),
             (CHK_TB_MAXIMIZED, "Make taskbar solid when a window is maximized"),
+            (598, "Puts the clock in the middle of the bar"),
+            (599, "Shows the bar on every screen"),
+            (595, "Opens Quick settings"),
             (layout::TOP_BAR_ON, "A menu bar at the top of the screen, like on a Mac"),
             (CHK_TB_SECONDS, "Show seconds in the taskbar clock"),
             (CHK_TB_MIDDLE, "Close an app with the middle mouse button on its taskbar icon"),
@@ -2105,9 +2125,12 @@ impl App {
 
     /// A Desktop option changed:
     fn desktop_changed(&mut self) {
-        self.top_bar.darkness = self.taskbar.opacity;
         self.set_controls();
         self.enabled();
+        let options_change = self.controls.get(&layout::TOP_BAR_SHAPES[0]).is_some_and(|tile| tile.visible) != (self.placed_tab() == layout::DESKTOP_TAB_TOP);
+        if options_change {
+            self.place();
+        }
     }
 
     fn apply_desktop(&mut self) {
@@ -2557,19 +2580,18 @@ impl App {
     /// Draws the top bar again when it would look different.
     fn picture_top_bar(&mut self) {
         let wanted = self.page == PAGE_DESKTOP && self.desktop_tab == DESKTOP_TAB_TASKBAR && self.top_bar.enabled;
-        let (unit, wide) = (desktop_preview::top_bar_height(self.scene.preview) / 28.0, self.scene.preview.w);
+        let (unit, wide) = (desktop_preview::top_bar_unit(self.scene.preview, self.top_bar.size), self.scene.preview.w);
         if !wanted || wide < 10.0 {
             return;
         }
-        let seconds = self.taskbar.clock_seconds;
-        let mut set = self.top_bar.clone();
-        set.darkness = self.taskbar.opacity;
+        let set = self.top_bar.clone();
+        let seconds = set.seconds;
         let scale = unit * self.dpi as f32 / 96.0;
         let key = format!("{set:?} {seconds} {wide} {scale} {:?}", rutova_win::real_desk::clock(seconds));
         if self.top_bar_picture.as_ref().is_some_and(|(old, _)| *old == key) {
             return;
         }
-        let Some(new) = rutova_win::top_bar::picture(wide / unit, scale, &set, "Rutova", seconds) else { return };
+        let Some(new) = rutova_win::top_bar::picture(wide / unit, scale, &set, "Rutova") else { return };
         if let Some((_, old)) = self.top_bar_picture.replace((key, Arc::new(new))) {
             self.canvas.remove_image(old.id);
         }
@@ -2662,7 +2684,7 @@ impl App {
             rect.right as f32 * 96.0 / self.dpi as f32,
             rect.bottom as f32 * 96.0 / self.dpi as f32,
             self.page,
-            self.page_tab(),
+            self.placed_tab(),
             &self.screen_bounds(),
         );
         for widget in self.controls.values_mut() {
@@ -3626,7 +3648,6 @@ impl App {
         self.applied_hud = self.taskbar_hud.clone();
         self.applied_start_menu = self.start_menu.clone();
         self.top_bar = top_bar_page::saved(&self.directory);
-        self.top_bar.darkness = self.taskbar.opacity;
         self.applied_top_bar = self.top_bar.clone();
         self.applied_widgets = self.widgets.clone();
         if selection_broken || lib_err || pl_err {
@@ -3907,9 +3928,7 @@ impl App {
         if let Some(widget) = self.control_mut(CLEAR_NIGHT_WALLPAPER) {
             widget.enabled = available && has_night;
         }
-        // The top bar takes the place of the taskbar, so its looks have nothing to change.
-        let away = self.top_bar.enabled;
-        let tb_on = self.taskbar.enabled && !away;
+        let tb_on = self.taskbar.enabled;
         let tb_clear = self.taskbar.style == "clear";
         let tb_float = self.taskbar.floating;
         for i in 0..UI_TASKBAR_STYLES.len() as i32 {
@@ -3927,16 +3946,15 @@ impl App {
         }
         for id in [CHK_TB_SECONDS, CHK_TB_MIDDLE] {
             if let Some(widget) = self.control_mut(id) {
-                let used = id == CHK_TB_SECONDS || !away;
-                widget.enabled = available && used && rutova_win::session::windows_build() >= 22000;
+                widget.enabled = available && rutova_win::session::windows_build() >= 22000;
             }
         }
         if let Some(widget) = self.control_mut(SLD_TB_OPACITY) {
-            widget.enabled = available && (tb_on || away);
+            widget.enabled = available && tb_on;
         }
         for id in [CHK_TB_ENABLED, TASKBAR_CUSTOM] {
             if let Some(widget) = self.control_mut(id) {
-                widget.enabled = available && !away;
+                widget.enabled = available;
             }
         }
         if let Some(widget) = self.control_mut(SLD_TB_RADIUS) {
@@ -5205,7 +5223,7 @@ impl App {
         if matches!(self.page, PAGE_DESKTOP | layout::PAGE_WIDGETS) {
             view.seen = Arc::clone(&self.seen);
             if self.looked_at.is_some() || !self.still_capture {
-                let seconds = self.page == PAGE_DESKTOP && self.taskbar.clock_seconds;
+                let seconds = self.page == PAGE_DESKTOP && (if self.top_bar.enabled { self.top_bar.seconds } else { self.taskbar.clock_seconds });
                 view.clock = rutova_win::real_desk::clock(seconds);
                 if seconds && !self.still_capture && unsafe { GetForegroundWindow() } == self.window {
                     unsafe { SetTimer(Some(self.window), TIMER_SECOND, 1000, None) };
@@ -5579,6 +5597,7 @@ impl App {
                 component.selected |= ((180..=185).contains(&widget.id)
                     && widget.id - 180 == self.page)
                     || self.search_selected(widget.id)
+                    || self.is_top_bar_shape(widget.id)
                     || ((196..=198).contains(&widget.id) && widget.id - 196 == self.library_filter)
                     || ((INSPECTOR_TAB_BASE..INSPECTOR_TAB_BASE + 4).contains(&widget.id)
                         && self.inspector_tab == widget.id - INSPECTOR_TAB_BASE)
@@ -7080,6 +7099,9 @@ impl App {
             self.read_controls(false);
             self.set_controls();
             self.live_settings();
+            return;
+        }
+        if self.slide_top_bar(id) {
             return;
         }
         if id == SLD_TB_OPACITY || id == SLD_TB_RADIUS {
@@ -11773,8 +11795,6 @@ mod wiring_tests {
             CHK_TB_SECONDS,
             CHK_TB_MIDDLE,
             layout::TOP_BAR_ON,
-            layout::TOP_BAR_MENUS,
-            layout::TOP_BAR_SIGNS,
             BTN_DESKTOP_TAB_TB,
             BTN_DESKTOP_TAB_STATS,
             BTN_DESKTOP_TAB_SM,
@@ -11862,6 +11882,8 @@ mod wiring_tests {
             BTN_WGT_PARAM_RESET,
         ]
         .into_iter()
+        .chain(layout::TOP_BAR_PARTS)
+        .chain(layout::TOP_BAR_SHAPES)
         .chain((0..WallpaperSources::all.len() as i32).map(|i| WALLPAPER_SOURCE_BASE + i))
         .chain((layout::SEARCH_ON..=layout::SEARCH_CLEAR).filter(|id| ![603, 611, 612].contains(id)))
         .chain(layout::SCREEN_BASE..layout::SCREEN_BASE + layout::MOST_SCREENS as i32)
@@ -11924,6 +11946,8 @@ mod wiring_tests {
             VISUAL_SHARPNESS,
             SLD_TB_OPACITY,
             SLD_TB_RADIUS,
+            layout::TOP_BAR_DARK.1,
+            layout::TOP_BAR_SIZE.1,
             SLD_SM_OPACITY,
             SLD_SM_RADIUS,
             SLD_RADIAL_RADIUS,

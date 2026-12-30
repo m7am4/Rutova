@@ -1152,7 +1152,7 @@ impl PremulWidgetCanvas {
         }
     }
 
-    fn draw_still(&mut self, still: &Still, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
+    pub(crate) fn draw_still(&mut self, still: &Still, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
         self.upload(still);
         let Some(t) = &self.target else {
             return;

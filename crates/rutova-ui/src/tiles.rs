@@ -71,14 +71,24 @@ fn face(id: i32) -> Option<Face> {
         425 => ('\u{E823}', "Clock seconds", ""),
         426 => ('\u{E962}', "Middle click", "Closes apps"),
         TOP_BAR_ON => ('\u{E90E}', "Top bar", ""),
-        TOP_BAR_MENUS => ('\u{E700}', "Menus", "On the top bar"),
-        TOP_BAR_SIGNS => ('\u{E701}', "Icons", "On the top bar"),
+        581 => ('\u{E80A}', "Logo", ""),
+        582 => ('\u{E8D2}', "App name", ""),
+        583 => ('\u{E700}', "Menus", ""),
+        596 => ('\u{E787}', "Date", ""),
+        584 => ('\u{E83F}', "Battery", ""),
+        585 => ('\u{E701}', "Wi-Fi", ""),
+        593 => (sign::SOUND, "Sound", ""),
+        594 => (sign::SEARCH, "Search", ""),
+        595 => ('\u{E9E9}', "Controls", ""),
+        597 => ('\u{E823}', "Seconds", ""),
+        598 => ('\u{E8E3}', "Center clock", ""),
+        599 => ('\u{E7F4}', "All screens", ""),
         462 => ('\u{E8A9}', "Start menu", ""),
         473 => ('\u{E823}', "Recommended", ""),
         474 => ('\u{E71D}', "All apps", ""),
         475 => (sign::SEARCH, "Search", ""),
         476 => (sign::BAR, "Bottom bar", ""),
-        481 => ('\u{E9D9}', "PC stats", ""),
+        481 => ('\u{E9D9}', "PC stats", "Click one for its apps"),
         484 => ('\u{E950}', "CPU", ""),
         485 => ('\u{E964}', "Memory", ""),
         486 => (sign::SCREEN, "Graphics", ""),
@@ -218,7 +228,7 @@ pub fn is_tab(id: i32) -> bool {
 }
 
 pub fn is_style(id: i32) -> bool {
-    (402..=406).contains(&id) || (465..=467).contains(&id) || matches!(id, TASKBAR_CUSTOM | START_CUSTOM)
+    (402..=406).contains(&id) || TOP_BAR_SHAPES.contains(&id) || (465..=467).contains(&id) || matches!(id, TASKBAR_CUSTOM | START_CUSTOM)
 }
 
 /// Text colours on a tile:
@@ -562,7 +572,20 @@ fn style(c: &mut Canvas, r: Rect, v: &Component) {
             c.fill(Rect::new(at - 2.0, y - 2.0, 4.0, 4.0), WHITE, 1.0);
         }
     };
-    if v.id < 460 {
+    if let Some(shape) = TOP_BAR_SHAPES.iter().position(|id| *id == v.id) {
+        let top = desk.y + if shape == 0 { 0.0 } else { 4.0 };
+        let mut bar = |x: f32, w: f32, round: f32| c.fill(Rect::new(x, top, w, 9.0), BAR, round);
+        match shape {
+            0 => bar(desk.x, desk.w, 0.0),
+            1 => bar(desk.x + 6.0, desk.w - 12.0, 4.5),
+            _ => {
+                bar(desk.x + 6.0, 34.0, 4.5);
+                bar(desk.right() - 32.0, 26.0, 4.5);
+            }
+        }
+        icons(c, desk.x + 22.0, top + 4.5, 3);
+        icons(c, desk.right() - 19.0, top + 4.5, 2);
+    } else if v.id < 460 {
         match v.id {
             402 => {}
             403 => c.fill(Rect::new(x - desk.w * 0.34, floor - 13.0, desk.w * 0.68, 9.0), BAR, 4.5),

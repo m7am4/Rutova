@@ -12,7 +12,9 @@ use rutova_core::taskbar_hud::{
     build_hud_cells, HudMetricCell, TaskbarHudSettings, TelemetrySample,
 };
 use rutova_core::Json;
+use rutova_core::usage::Usage;
 use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
@@ -44,14 +46,14 @@ use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_R
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    LoadCursorW, SetCursor, IDC_HAND, MA_NOACTIVATE, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_SETCURSOR,
     RegisterClassExW, SetWindowPos, ShowWindow, UpdateLayeredWindow, GWL_EXSTYLE, GW_HWNDPREV, HWND_TOPMOST,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA, WM_NCHITTEST,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA,
     WNDCLASSEXW, WS_EX_LAYERED, WS_EX_LAYOUTRTL, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    WS_POPUP,
 };
 use windows_numerics::{Matrix3x2, Vector2};
 
-const HTTRANSPARENT: isize = -1;
 const HUD_WINDOW_CLASS: &str = "RutovaTaskbarHud";
 
 #[derive(Clone, Debug, PartialEq)]
@@ -89,11 +91,30 @@ struct LayeredDib {
     dc: HDC,
     bitmap: HBITMAP,
     old_obj: HGDIOBJ,
+    bits: *mut u32,
     width: i32,
     height: i32,
 }
 
+/// Where each number is in its window, for clicks.
+type Places = HashMap<isize, Vec<(RECT, Usage)>>;
+static PLACES: Mutex<Option<Places>> = Mutex::new(None);
+
+fn usage_at(window: HWND, x: i32, y: i32) -> Option<(RECT, Usage)> {
+    let places = PLACES.lock().ok()?;
+    let all = places.as_ref()?.get(&(window.0 as isize))?;
+    all.iter().find(|(at, _)| x >= at.left && x < at.right && y >= at.top && y < at.bottom).copied()
+}
+
 impl LayeredDib {
+    /// Empty points let clicks through to the taskbar, so they get a layer nobody can see.
+    fn catch_clicks(&self) {
+        let points = unsafe { std::slice::from_raw_parts_mut(self.bits, (self.width * self.height) as usize) };
+        for point in points.iter_mut().filter(|point| **point >> 24 == 0) {
+            *point = 0x0100_0000;
+        }
+    }
+
     fn new(width: i32, height: i32) -> Option<Self> {
         if width <= 0 || height <= 0 {
             return None;
@@ -134,6 +155,7 @@ impl LayeredDib {
             dc,
             bitmap,
             old_obj,
+            bits: bits.cast(),
             width,
             height,
         })
@@ -747,6 +769,7 @@ impl TaskbarHudController {
     }
 
     pub fn restore(&mut self) {
+        crate::stats_panel::close();
         self.windows.clear();
         self.canvas.release_surface_caches();
         self.visible_monitors = 0;
@@ -1041,6 +1064,25 @@ impl TaskbarHudController {
                         placement.tight,
                         light_theme,
                     );
+                    dib.catch_clicks();
+                    let (pad, stripe, gap) = hud_spacing(active_style, settings.compact, placement.tight);
+                    let mut x = pad + stripe;
+                    let mut places = Vec::new();
+                    for (index, cell) in visible_cells.iter().enumerate() {
+                        let pixel = |part: f32| (part * scale).round() as i32;
+                        let wide = placement.col_widths.get(index).copied().unwrap_or(0.0);
+                        let at = if on_side {
+                            let y = index as f32 * STACK_CELL;
+                            RECT { left: 0, top: pixel(y), right: hud_w_px, bottom: pixel(y + STACK_CELL) }
+                        } else {
+                            RECT { left: pixel(x - gap / 2.0), top: 0, right: pixel(x + wide + gap / 2.0), bottom: hud_h_px }
+                        };
+                        x += wide + gap;
+                        places.extend(Usage::of(cell.accent_kind).map(|usage| (at, usage)));
+                    }
+                    if let Ok(mut all) = PLACES.lock() {
+                        all.get_or_insert_with(HashMap::new).insert(entry.hwnd.0 as isize, places);
+                    }
                     let dst = POINT {
                         x: hud_x_px,
                         y: hud_y_px,
@@ -1718,7 +1760,6 @@ fn create_hud_window() -> Option<HWND> {
         CreateWindowExW(
             WS_EX_LAYERED
                 | WS_EX_TOPMOST
-                | WS_EX_TRANSPARENT
                 | WS_EX_TOOLWINDOW
                 | WS_EX_NOACTIVATE,
             PCWSTR(cls.as_ptr()),
@@ -1744,8 +1785,28 @@ unsafe extern "system" fn hud_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if msg == WM_NCHITTEST {
-        return LRESULT(HTTRANSPARENT);
+    let at = || (i32::from((lparam.0 & 0xFFFF) as i16), i32::from((lparam.0 >> 16 & 0xFFFF) as i16));
+    match msg {
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_SETCURSOR => {
+            SetCursor(LoadCursorW(None, IDC_HAND).ok());
+            return LRESULT(1);
+        }
+        WM_LBUTTONUP => {
+            let (x, y) = at();
+            let mut area = RECT::default();
+            if let (Some((place, usage)), true) = (usage_at(hwnd, x, y), GetWindowRect(hwnd, &mut area).is_ok()) {
+                let over = RECT {
+                    left: area.left + place.left,
+                    top: area.top + place.top,
+                    right: area.left + place.right,
+                    bottom: area.top + place.bottom,
+                };
+                crate::stats_panel::toggle(usage, over);
+            }
+            return LRESULT(0);
+        }
+        _ => {}
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
