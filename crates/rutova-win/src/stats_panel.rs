@@ -203,6 +203,7 @@ impl Panel {
         }
         unsafe {
             SetTimer(Some(self.window), TIMER_LOOK, if self.rows.is_some() { 1_500 } else { 500 }, None);
+            GetAsyncKeyState(i32::from(VK_ESCAPE.0));
             SetTimer(Some(self.window), TIMER_WATCH, 40, None);
         }
     }
@@ -267,7 +268,9 @@ impl Panel {
             self.foot_lit = false;
             self.draw();
         }
-        held(VK_ESCAPE) || (fresh && !ours)
+        // The last bit remembers a tap between two looks.
+        let escaped = unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE.0)) } != 0;
+        escaped || (fresh && !ours)
     }
 
     fn on_foot(&self, y: f32) -> bool {

@@ -981,6 +981,10 @@ fn is_due(when: &mut Option<Instant>) -> bool {
 
 impl Worker {
     fn new(shared: Arc<Shared>, folder: PathBuf, scope: Scope, times: Times) -> Self {
+        // A young list is good enough until somebody searches, which lists again.
+        let young = std::fs::metadata(folder.join("files.dat"))
+            .and_then(|file| file.modified())
+            .is_ok_and(|when| when.elapsed().is_ok_and(|age| age.as_secs() < OLD_LIST as u64));
         Self {
             shared,
             folder,
@@ -994,7 +998,7 @@ impl Worker {
             listed: false,
             listed_at: 0,
             list_ended: None,
-            list_due: Some(Instant::now() + times.first),
+            list_due: (!young).then(|| Instant::now() + times.first),
             dirty: false,
             no_file: false,
             question: None,
