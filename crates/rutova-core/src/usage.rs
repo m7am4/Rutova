@@ -72,6 +72,23 @@ pub fn size(bytes: f64) -> String {
     }
 }
 
+/// Plain names for the parts of Windows that do a lot.
+pub fn part_of_windows(program: &str) -> Option<&'static str> {
+    Some(match program.to_ascii_lowercase().as_str() {
+        "svchost.exe" => "Windows services",
+        "system" | "ntoskrnl.exe" => "Windows",
+        "registry" | "csrss.exe" | "wininit.exe" | "services.exe" | "lsass.exe" | "smss.exe" | "winlogon.exe" => "Windows system",
+        "dwm.exe" => "Windows desktop",
+        "memory compression" => "Compressed memory",
+        "msmpeng.exe" | "mpdefendercoreservice.exe" | "nissrv.exe" => "Windows Security",
+        "searchindexer.exe" | "searchprotocolhost.exe" => "Windows Search",
+        "audiodg.exe" => "Windows sound",
+        "wmiprvse.exe" => "Windows monitoring",
+        "tiworker.exe" | "trustedinstaller.exe" => "Windows Update",
+        _ => return None,
+    })
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct User {
     /// File name of the program, such as "brave.exe".
@@ -122,6 +139,7 @@ mod tests {
         assert_eq!(Usage::Ram.say(1.5 * 1024.0 * 1024.0 * 1024.0), "1.5 GB");
         assert_eq!((Usage::Net.say(1.0), Usage::Net.say(7.0)), ("1 connection".into(), "7 connections".into()));
         assert_eq!(Usage::Disk.say(2.0 * 1024.0 * 1024.0), "2.0 MB/s");
+        assert_eq!((part_of_windows("SvcHost.exe"), part_of_windows("brave.exe")), (Some("Windows services"), None));
         assert!(Usage::of(9).is_none() && Usage::of(1) == Some(Usage::Ram));
     }
 }

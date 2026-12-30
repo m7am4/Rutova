@@ -5,7 +5,7 @@ use crate::top_bar::{described, program_of, show};
 use crate::usage::Watch;
 use crate::widget_render::{AlignKind, FontFamilyKind, PremulWidgetCanvas, WidgetDib};
 use rutova_core::top_bar::shorter;
-use rutova_core::usage::{biggest, Usage, User};
+use rutova_core::usage::{biggest, part_of_windows, Usage, User};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -77,7 +77,7 @@ struct Panel {
     window: HWND,
     canvas: PremulWidgetCanvas,
     wanted: Wanted,
-    watch: Watch,
+    watch: Option<Watch>,
     rows: Option<Vec<Row>>,
     known: HashMap<String, (String, Option<Still>)>,
     scale: f32,
@@ -109,7 +109,7 @@ fn run() {
                 window,
                 canvas: PremulWidgetCanvas::new(),
                 wanted,
-                watch: Watch::new(wanted.usage),
+                watch: None,
                 rows: None,
                 known: HashMap::new(),
                 scale: 1.0,
@@ -189,12 +189,19 @@ fn class_under(at: POINT) -> String {
 impl Panel {
     fn start(&mut self) {
         self.place();
-        if !self.watch.needs_two_looks() {
-            self.look();
-        }
         self.draw();
         unsafe {
             let _ = ShowWindow(self.window, SW_SHOWNOACTIVATE);
+        }
+        // Windows can need half a second to start counting, so the panel is there first.
+        let watch = Watch::new(self.wanted.usage);
+        let ready = !watch.needs_two_looks();
+        self.watch = Some(watch);
+        if ready {
+            self.look();
+            self.draw();
+        }
+        unsafe {
             SetTimer(Some(self.window), TIMER_LOOK, if self.rows.is_some() { 1_500 } else { 500 }, None);
             SetTimer(Some(self.window), TIMER_WATCH, 40, None);
         }
@@ -202,7 +209,7 @@ impl Panel {
 
     fn change(&mut self, wanted: Wanted) {
         self.wanted = wanted;
-        self.watch = Watch::new(wanted.usage);
+        self.watch = None;
         self.rows = None;
         self.was_down = true;
         self.start();
@@ -234,7 +241,8 @@ impl Panel {
 
     fn look(&mut self) {
         let usage = self.wanted.usage;
-        let top = biggest(usage, self.watch.look(), ROWS);
+        let Some(watch) = &mut self.watch else { return };
+        let top = biggest(usage, watch.look(), ROWS);
         let known = &mut self.known;
         self.rows = Some(top.into_iter().map(|user| row(known, user)).collect());
     }
@@ -292,6 +300,9 @@ impl Panel {
 
 fn row(known: &mut HashMap<String, (String, Option<Still>)>, user: User) -> Row {
     let (name, icon) = known.entry(user.program.to_lowercase()).or_insert_with(|| {
+        if let Some(name) = part_of_windows(&user.program) {
+            return (name.into(), None);
+        }
         let path = program_of(user.process);
         let plain = user.program.trim_end_matches(".exe").trim_end_matches(".EXE");
         let name = path.as_deref().and_then(described).unwrap_or_else(|| plain.to_string());
@@ -320,7 +331,7 @@ fn draw_panel(c: &mut PremulWidgetCanvas, usage: Usage, rows: Option<&[Row]>, fo
         c.fill_rr(PAD, y + 2.0, ((w - 2.0 * PAD) * share).max(12.0), ROW - 4.0, 9.0, WHITE, 0.08);
         match &row.icon {
             Some(icon) => c.draw_still(icon, 18.0, y + 8.0, 20.0, 20.0, 1.0),
-            None => c.fill_rr(18.0, y + 8.0, 20.0, 20.0, 6.0, WHITE, 0.22),
+            None => c.draw_text("\u{E713}", 18.0, y, 20.0, ROW, FontFamilyKind::Symbol, 16.0, 1, AlignKind::Center, WHITE, 0.85, false),
         }
         c.draw_text(&row.name, 48.0, y, 160.0, ROW - 1.0, ui, 13.0, 1, AlignKind::Left, WHITE, 1.0, false);
         c.draw_text(&usage.say(row.amount), w - 128.0, y, 110.0, ROW - 1.0, ui, 13.0, 2, AlignKind::Right, WHITE, 1.0, false);
