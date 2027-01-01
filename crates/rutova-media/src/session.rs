@@ -443,6 +443,12 @@ fn read_photo(asset: &Config) -> Result<Photo> {
 }
 
 const SETTLED_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+const PAUSED_FOR: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long until memory is given back again: soon after starting, then now and then while it plays.
+fn next_give_back(times: u32, playing: bool) -> Option<std::time::Duration> {
+    playing.then(|| std::time::Duration::from_secs(if times <= 1 { 60 } else { 600 }))
+}
 
 /// A GIF that is read picture by picture.
 struct MovingPicture {
@@ -1577,6 +1583,7 @@ struct MediaOwner {
     was_active: bool,
     /// When memory that only starting needed goes back to Windows.
     settled_at: Option<std::time::Instant>,
+    given_back: u32,
     waits: OwnerWaitSet,
 }
 
@@ -1606,6 +1613,7 @@ impl MediaOwner {
             initial_info: true,
             was_active: false,
             settled_at: Some(std::time::Instant::now() + SETTLED_AFTER),
+            given_back: 0,
             waits: OwnerWaitSet::new(),
         }
     }
@@ -1696,8 +1704,10 @@ impl MediaOwner {
             }
             self.process_samples();
             if self.settled_at.is_some_and(|at| std::time::Instant::now() >= at) {
-                self.settled_at = None;
                 rutova_win::process::give_back_memory();
+                self.given_back = self.given_back.saturating_add(1);
+                self.settled_at =
+                    next_give_back(self.given_back, self.was_active).map(|wait| std::time::Instant::now() + wait);
             }
             let mut expiry_deadline = i64::MAX;
             let mut content_deadline = i64::MAX;
@@ -1853,9 +1863,15 @@ impl MediaOwner {
                 && !self.shared.counters.read_pending.load(Ordering::Relaxed)
                 && self.armed_due.is_none();
             if motion_active {
-                self.was_active = true;
+                if !self.was_active {
+                    self.was_active = true;
+                    if self.given_back > 0 {
+                        self.settled_at = next_give_back(1, true).map(|wait| std::time::Instant::now() + wait);
+                    }
+                }
             } else if quiescent && self.was_active {
                 self.was_active = false;
+                self.settled_at = Some(std::time::Instant::now() + PAUSED_FOR);
                 for presenter in &mut self.presenters {
                     if !presenter.retired {
                         if let Some(native) = &mut presenter.native {
@@ -1870,6 +1886,10 @@ impl MediaOwner {
                         }
                     }
                 }
+            }
+            if let Some(at) = self.settled_at {
+                let left = at.saturating_duration_since(std::time::Instant::now()).as_millis() as u32;
+                timeout = timeout.min(left.saturating_add(1));
             }
             let target_qos = if quiescent {
                 QosMode::Eco
@@ -3299,6 +3319,7 @@ impl MediaOwner {
         self.update_info();
         *self.shared.swap_result.lock().unwrap() = outcome;
         self.settled_at = Some(std::time::Instant::now() + SETTLED_AFTER);
+        self.given_back = 0;
         self.shared.swap_done.set();
     }
 
@@ -5373,6 +5394,13 @@ mod photo_tests {
             let _ = DestroyWindow(window);
         }
         let _ = std::fs::remove_file(small);
+    }
+
+    #[test]
+    fn memory_is_given_back_again_only_while_it_plays() {
+        let secs = |times, playing| next_give_back(times, playing).map(|wait| wait.as_secs());
+        assert_eq!((secs(1, true), secs(2, true), secs(9, true)), (Some(60), Some(600), Some(600)));
+        assert_eq!((secs(1, false), secs(9, false)), (None, None));
     }
 
     #[test]
